@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual Environment
+.venv/
+venv/
+
+# Firebase & Secrets
+.env
+.env.*
+!.env.example
+serviceAccountKey.json
+*firebase-adminsdk*.json
+.streamlit/secrets.toml
+credentials/
+
+# Medical Image Data
+data/originals/*
+!data/originals/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+*.dcm
+*.dicom
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
