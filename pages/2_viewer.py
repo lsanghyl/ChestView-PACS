@@ -1,9 +1,10 @@
 import numpy as np
+import plotly.graph_objects as go
 import streamlit as st
 from pydicom.pixels import apply_modality_lut
 
 from services.dicom_utils import DicomReadError, read_dicom
-from services.roi import project_roi, select_roi
+from services.roi import project_roi, roi_statistics, select_roi
 from services.roi_widget import roi_selector
 from services.viewer_display import get_viewport, render_grayscale
 
@@ -82,5 +83,17 @@ if drag is not None:
 st.caption(f"원본 크기 (가로 × 세로) · {width} × {height} px")
 if roi:
     st.button("ROI 지우기", on_click=clear_roi)
-    st.write(f"ROI 좌상단 (x, y) · ({roi.left}, {roi.top})")
+    st.write(f"ROI 좌상단 (x, y, 0부터 시작) · ({roi.left}, {roi.top})")
     st.write(f"ROI 크기 (가로 × 세로) · {roi.width} × {roi.height} px")
+
+    stats = roi_statistics(pixels, roi)
+    mean_col, variance_col = st.columns(2)
+    mean_col.metric("평균", f"{stats.mean:,.2f}")
+    variance_col.metric("분산 (모분산)", f"{stats.variance:,.2f}")
+    histogram = go.Figure(go.Bar(
+        x=(stats.edges[:-1] + stats.edges[1:]) / 2,
+        y=stats.counts,
+        width=np.diff(stats.edges),
+    ))
+    histogram.update_layout(xaxis_title="원본 픽셀 값", yaxis_title="픽셀 수", height=280)
+    st.plotly_chart(histogram, key="viewer_roi_histogram")

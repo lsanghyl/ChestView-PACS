@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from math import ceil, floor
 
+import numpy as np
+
 from services.viewer_display import Viewport
 
 
@@ -63,3 +65,17 @@ def project_roi(viewport: Viewport, roi: ROI) -> tuple[float, float, float, floa
         (dx0 + (right - sx0) * scale_x) / width,
         (dy0 + (bottom - sy0) * scale_y) / height,
     )
+
+
+@dataclass(frozen=True)
+class ROIStatistics:
+    mean: float
+    variance: float
+    counts: np.ndarray
+    edges: np.ndarray
+
+
+def roi_statistics(pixels: np.ndarray, roi: ROI) -> ROIStatistics:
+    region = pixels[roi.top:roi.bottom, roi.left:roi.right]
+    counts, edges = np.histogram(region, bins=32 if region.min() != region.max() else 1)
+    return ROIStatistics(float(region.mean()), float(region.var()), counts, edges)
