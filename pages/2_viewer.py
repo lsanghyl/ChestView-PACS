@@ -1,7 +1,7 @@
 import numpy as np
 import streamlit as st
 
-from services.dicom_utils import read_dicom
+from services.dicom_utils import DicomReadError, read_dicom
 
 
 st.title("DICOM 뷰어")
@@ -9,7 +9,12 @@ uploaded_file = st.file_uploader("로컬 DICOM 파일 선택", type=["dcm", "dic
 if uploaded_file is None:
     st.stop()
 
-dataset, pixels = read_dicom(uploaded_file)
+try:
+    dataset, pixels = read_dicom(uploaded_file)
+except DicomReadError as exc:
+    st.error(str(exc))
+    st.stop()
+
 height, width = pixels.shape
 
 # Scale a display copy to 8 bits while keeping the stored pixels available for ROI.
