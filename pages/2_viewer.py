@@ -3,7 +3,7 @@ import streamlit as st
 from pydicom.pixels import apply_modality_lut
 
 from services.dicom_utils import DicomReadError, read_dicom
-from services.viewer_display import apply_viewport, render_grayscale
+from services.viewer_display import get_viewport, render_grayscale
 
 
 def reset_view():
@@ -58,5 +58,6 @@ with st.expander("Windowing 및 밝기", expanded=True):
         inverted=dataset.PhotometricInterpretation == "MONOCHROME1",
     )
 
-st.image(apply_viewport(display, zoom, pan_x, pan_y), caption="원본 DICOM")
+viewport = get_viewport(width, height, zoom, pan_x, pan_y)
+st.image(viewport.render(display), caption="원본 DICOM")
 st.caption(f"원본 크기 (가로 × 세로) · {width} × {height} px")
