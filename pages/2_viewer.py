@@ -3,6 +3,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from pydicom.pixels import apply_modality_lut
 
+from algorithms.gaussian import gaussian_filter, gaussian_kernel_size
 from services.dicom_utils import DicomReadError, read_dicom
 from services.roi import project_roi, roi_statistics, select_roi
 from services.roi_widget import roi_selector
@@ -65,15 +66,32 @@ with st.expander("Windowing 및 밝기", expanded=True):
         "윈도우 폭", min_value=0.01, value=max(0.01, maximum - minimum), key="viewer_width"
     )
     brightness = st.slider("밝기", -255, 255, 0, key="viewer_brightness")
-    display = render_grayscale(
-        intensities, center, window_width, brightness,
-        inverted=dataset.PhotometricInterpretation == "MONOCHROME1",
-    )
+
+inverted = dataset.PhotometricInterpretation == "MONOCHROME1"
+display = render_grayscale(intensities, center, window_width, brightness, inverted)
+
+compare_gaussian = st.toggle("Gaussian Filter 전후 비교", key="viewer_gaussian_enabled")
+if compare_gaussian:
+    sigma = st.slider("가우시안 표준편차 σ (px)", 0.25, 5.0, 0.75, 0.25)
+    kernel_size = gaussian_kernel_size(sigma)
+    st.caption(f"커널 크기 · {kernel_size} × {kernel_size} px")
 
 viewport = get_viewport(width, height, zoom, pan_x, pan_y)
 roi = st.session_state.get("viewer_roi")
 st.caption("영상 위를 드래그해 사각형 ROI를 선택하세요.")
-drag = roi_selector(viewport.render(display), project_roi(viewport, roi) if roi else None)
+if compare_gaussian:
+    original_col, filtered_col = st.columns(2)
+    original_col.markdown("**원본**")
+    with filtered_col:
+        st.markdown("**Gaussian Filter 결과**")
+        filtered = gaussian_filter(intensities, sigma)
+        filtered_display = render_grayscale(filtered, center, window_width, brightness, inverted)
+        st.image(viewport.render(filtered_display), width="content")
+else:
+    original_col = st.container()
+
+with original_col:
+    drag = roi_selector(viewport.render(display), project_roi(viewport, roi) if roi else None)
 if drag is not None:
     selected = select_roi(viewport, drag)
     if selected is not None and selected != roi:
