@@ -69,6 +69,12 @@
 
    `python -m streamlit run app.py`
 
+### DICOM 뷰어 확인
+
+1. [공개 흉부 X-ray 테스트 샘플](https://github.com/uavila/dicom-test-files/blob/main/files/gdcm-CR-MONO1-10-chest.dcm)을 내려받는다.
+2. 앱의 사이드바에서 **viewer**를 열고 **로컬 DICOM 파일 선택**에서 샘플을 고른다.
+3. 흑백 영상과 원본 크기 `440 × 440 px`가 표시되는지 확인한다.
+
 ## 협업 규칙
 
 - main 브랜치는 안정적인 통합 버전을 유지한다.
