@@ -2,6 +2,17 @@ import numpy as np
 from PIL import Image
 
 
+def render_grayscale(
+    pixels: np.ndarray, center: float, width: float, brightness: int, inverted: bool
+) -> np.ndarray:
+    """Map the selected intensity interval to grayscale, then adjust display brightness."""
+    lower = center - width / 2
+    normalized = np.clip((pixels.astype(np.float64) - lower) / width, 0, 1)
+    if inverted:
+        normalized = 1 - normalized
+    return np.rint(np.clip(normalized * 255 + brightness, 0, 255)).astype(np.uint8)
+
+
 def apply_viewport(
     pixels: np.ndarray, zoom: float, pan_x: int, pan_y: int
 ) -> Image.Image:
