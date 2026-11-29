@@ -3,6 +3,8 @@ import streamlit as st
 from pydicom.pixels import apply_modality_lut
 
 from services.dicom_utils import DicomReadError, read_dicom
+from services.roi import project_roi, select_roi
+from services.roi_widget import roi_selector
 from services.viewer_display import get_viewport, render_grayscale
 
 
@@ -14,9 +16,18 @@ def reset_view():
         st.session_state.pop(key, None)
 
 
+def clear_roi():
+    st.session_state.pop("viewer_roi", None)
+
+
+def change_file():
+    reset_view()
+    clear_roi()
+
+
 st.title("DICOM 뷰어")
 uploaded_file = st.file_uploader(
-    "로컬 DICOM 파일 선택", type=["dcm", "dicom"], on_change=reset_view
+    "로컬 DICOM 파일 선택", type=["dcm", "dicom"], on_change=change_file
 )
 if uploaded_file is None:
     st.stop()
@@ -59,5 +70,17 @@ with st.expander("Windowing 및 밝기", expanded=True):
     )
 
 viewport = get_viewport(width, height, zoom, pan_x, pan_y)
-st.image(viewport.render(display), caption="원본 DICOM")
+roi = st.session_state.get("viewer_roi")
+st.caption("영상 위를 드래그해 사각형 ROI를 선택하세요.")
+drag = roi_selector(viewport.render(display), project_roi(viewport, roi) if roi else None)
+if drag is not None:
+    selected = select_roi(viewport, drag)
+    if selected is not None and selected != roi:
+        st.session_state["viewer_roi"] = selected
+        st.rerun()
+
 st.caption(f"원본 크기 (가로 × 세로) · {width} × {height} px")
+if roi:
+    st.button("ROI 지우기", on_click=clear_roi)
+    st.write(f"ROI 좌상단 (x, y) · ({roi.left}, {roi.top})")
+    st.write(f"ROI 크기 (가로 × 세로) · {roi.width} × {roi.height} px")
