@@ -1,3 +1,5 @@
+import logging
+
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
@@ -8,6 +10,11 @@ from services.dicom_utils import DicomReadError, read_dicom
 from services.roi import project_roi, roi_statistics, select_roi
 from services.roi_widget import roi_selector
 from services.viewer_display import get_viewport, render_grayscale
+from services.xray_classifier import MODEL_WEIGHTS, load_classifier, predict_xray, prepare_xray
+
+
+logger = logging.getLogger(__name__)
+get_classifier = st.cache_resource(show_spinner=False)(load_classifier)
 
 
 def reset_view():
@@ -25,6 +32,33 @@ def clear_roi():
 def change_file():
     reset_view()
     clear_roi()
+    st.session_state.pop("viewer_ai_scores", None)
+
+
+def show_ai_analysis(dataset, pixels):
+    st.subheader("AI 분석")
+    st.caption(f"TorchXRayVision {MODEL_WEIGHTS} · 정면 흉부 X-ray 다중 라벨 분류")
+    if st.button("AI 분석 실행"):
+        st.session_state.pop("viewer_ai_scores", None)
+        try:
+            image = prepare_xray(dataset, pixels)
+        except (TypeError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            try:
+                with st.spinner("AI 모델이 영상을 분석하는 중입니다."):
+                    st.session_state["viewer_ai_scores"] = predict_xray(get_classifier(), image)
+            except Exception:
+                logger.exception("Chest X-ray inference failed")
+                st.error("AI 분석을 완료하지 못했습니다. 모델 설치와 가중치 다운로드 상태를 확인하세요.")
+
+    scores = st.session_state.get("viewer_ai_scores")
+    if scores is not None:
+        st.caption("교육용 모델 예측 점수입니다. 실제 진단에는 사용하지 않습니다.")
+        st.table({
+            "영상 소견": [label for label, _ in scores],
+            "모델 예측 점수": [f"{score:.3f}" for _, score in scores],
+        })
 
 
 st.title("DICOM 뷰어")
@@ -40,78 +74,83 @@ except DicomReadError as exc:
     st.error(str(exc))
     st.stop()
 
-height, width = pixels.shape
+viewer_tab, analysis_tab = st.tabs(["영상 뷰어", "AI 분석"])
+with viewer_tab:
+    height, width = pixels.shape
 
-try:
-    intensities = apply_modality_lut(pixels, dataset)
-    minimum, maximum = float(intensities.min()), float(intensities.max())
-    if not np.isfinite([minimum, maximum]).all():
-        raise ValueError("Non-finite intensities")
-except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-    st.error("DICOM의 픽셀 값 변환 정보를 읽을 수 없습니다.")
-    st.stop()
+    try:
+        intensities = apply_modality_lut(pixels, dataset)
+        minimum, maximum = float(intensities.min()), float(intensities.max())
+        if not np.isfinite([minimum, maximum]).all():
+            raise ValueError("Non-finite intensities")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        st.error("DICOM의 픽셀 값 변환 정보를 읽을 수 없습니다.")
+        st.stop()
 
-zoom = st.slider("확대·축소", 0.5, 4.0, 1.0, 0.25, key="viewer_zoom", format="%.2fx")
-horizontal, vertical = st.columns(2)
-pan_x = horizontal.slider("가로 이동", -100, 100, 0, key="viewer_pan_x", disabled=zoom <= 1)
-pan_y = vertical.slider("세로 이동", -100, 100, 0, key="viewer_pan_y", disabled=zoom <= 1)
-st.button("뷰어 초기화", on_click=reset_view)
+    zoom = st.slider("확대·축소", 0.5, 4.0, 1.0, 0.25, key="viewer_zoom", format="%.2fx")
+    horizontal, vertical = st.columns(2)
+    pan_x = horizontal.slider("가로 이동", -100, 100, 0, key="viewer_pan_x", disabled=zoom <= 1)
+    pan_y = vertical.slider("세로 이동", -100, 100, 0, key="viewer_pan_y", disabled=zoom <= 1)
+    st.button("뷰어 초기화", on_click=reset_view)
 
-with st.expander("Windowing 및 밝기", expanded=True):
-    center_col, width_col = st.columns(2)
-    center = center_col.number_input(
-        "윈도우 중심", value=(minimum + maximum) / 2, key="viewer_center"
-    )
-    window_width = width_col.number_input(
-        "윈도우 폭", min_value=0.01, value=max(0.01, maximum - minimum), key="viewer_width"
-    )
-    brightness = st.slider("밝기", -255, 255, 0, key="viewer_brightness")
+    with st.expander("Windowing 및 밝기", expanded=True):
+        center_col, width_col = st.columns(2)
+        center = center_col.number_input(
+            "윈도우 중심", value=(minimum + maximum) / 2, key="viewer_center"
+        )
+        window_width = width_col.number_input(
+            "윈도우 폭", min_value=0.01, value=max(0.01, maximum - minimum), key="viewer_width"
+        )
+        brightness = st.slider("밝기", -255, 255, 0, key="viewer_brightness")
 
-inverted = dataset.PhotometricInterpretation == "MONOCHROME1"
-display = render_grayscale(intensities, center, window_width, brightness, inverted)
+    inverted = dataset.PhotometricInterpretation == "MONOCHROME1"
+    display = render_grayscale(intensities, center, window_width, brightness, inverted)
 
-compare_gaussian = st.toggle("Gaussian Filter 전후 비교", key="viewer_gaussian_enabled")
-if compare_gaussian:
-    sigma = st.slider("가우시안 표준편차 σ (px)", 0.25, 5.0, 0.75, 0.25)
-    kernel_size = gaussian_kernel_size(sigma)
-    st.caption(f"커널 크기 · {kernel_size} × {kernel_size} px")
+    compare_gaussian = st.toggle("Gaussian Filter 전후 비교", key="viewer_gaussian_enabled")
+    if compare_gaussian:
+        sigma = st.slider("가우시안 표준편차 σ (px)", 0.25, 5.0, 0.75, 0.25)
+        kernel_size = gaussian_kernel_size(sigma)
+        st.caption(f"커널 크기 · {kernel_size} × {kernel_size} px")
 
-viewport = get_viewport(width, height, zoom, pan_x, pan_y)
-roi = st.session_state.get("viewer_roi")
-st.caption("영상 위를 드래그해 사각형 ROI를 선택하세요.")
-if compare_gaussian:
-    original_col, filtered_col = st.columns(2)
-    original_col.markdown("**원본**")
-    with filtered_col:
-        st.markdown("**Gaussian Filter 결과**")
-        filtered = gaussian_filter(intensities, sigma)
-        filtered_display = render_grayscale(filtered, center, window_width, brightness, inverted)
-        st.image(viewport.render(filtered_display), width="content")
-else:
-    original_col = st.container()
+    viewport = get_viewport(width, height, zoom, pan_x, pan_y)
+    roi = st.session_state.get("viewer_roi")
+    st.caption("영상 위를 드래그해 사각형 ROI를 선택하세요.")
+    if compare_gaussian:
+        original_col, filtered_col = st.columns(2)
+        original_col.markdown("**원본**")
+        with filtered_col:
+            st.markdown("**Gaussian Filter 결과**")
+            filtered = gaussian_filter(intensities, sigma)
+            filtered_display = render_grayscale(filtered, center, window_width, brightness, inverted)
+            st.image(viewport.render(filtered_display), width="content")
+    else:
+        original_col = st.container()
 
-with original_col:
-    drag = roi_selector(viewport.render(display), project_roi(viewport, roi) if roi else None)
-if drag is not None:
-    selected = select_roi(viewport, drag)
-    if selected is not None and selected != roi:
-        st.session_state["viewer_roi"] = selected
-        st.rerun()
+    with original_col:
+        drag = roi_selector(viewport.render(display), project_roi(viewport, roi) if roi else None)
+    if drag is not None:
+        selected = select_roi(viewport, drag)
+        if selected is not None and selected != roi:
+            st.session_state["viewer_roi"] = selected
+            st.rerun()
 
-st.caption(f"원본 크기 (가로 × 세로) · {width} × {height} px")
-if roi:
-    st.button("ROI 지우기", on_click=clear_roi)
-    st.write(f"ROI 좌상단 (x, y, 0부터 시작) · ({roi.left}, {roi.top})")
-    st.write(f"ROI 크기 (가로 × 세로) · {roi.width} × {roi.height} px")
+    st.caption(f"원본 크기 (가로 × 세로) · {width} × {height} px")
+    if roi:
+        st.button("ROI 지우기", on_click=clear_roi)
+        st.write(f"ROI 좌상단 (x, y, 0부터 시작) · ({roi.left}, {roi.top})")
+        st.write(f"ROI 크기 (가로 × 세로) · {roi.width} × {roi.height} px")
 
-    stats = roi_statistics(pixels, roi)
-    mean_col, variance_col = st.columns(2)
-    mean_col.metric("평균", f"{stats.mean:,.2f}")
-    variance_col.metric("분산 (모분산)", f"{stats.variance:,.2f}")
-    histogram = go.Figure(go.Bar(
-        x=(stats.edges[:-1] + stats.edges[1:]) / 2,
-        y=stats.counts,
-        width=np.diff(stats.edges),
-    ))
-    histogram.update_layout(xaxis_title="원본 픽셀 값", yaxis_title="픽셀 수", height=280)
-    st.plotly_chart(histogram, key="viewer_roi_histogram")
+        stats = roi_statistics(pixels, roi)
+        mean_col, variance_col = st.columns(2)
+        mean_col.metric("평균", f"{stats.mean:,.2f}")
+        variance_col.metric("분산 (모분산)", f"{stats.variance:,.2f}")
+        histogram = go.Figure(go.Bar(
+            x=(stats.edges[:-1] + stats.edges[1:]) / 2,
+            y=stats.counts,
+            width=np.diff(stats.edges),
+        ))
+        histogram.update_layout(xaxis_title="원본 픽셀 값", yaxis_title="픽셀 수", height=280)
+        st.plotly_chart(histogram, key="viewer_roi_histogram")
+
+with analysis_tab:
+    show_ai_analysis(dataset, pixels)
