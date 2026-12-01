@@ -1,4 +1,4 @@
-streamlit
+streamlit>=1.67
 firebase-admin
 requests
 pydicom
@@ -8,3 +8,4 @@ pandas
 Pillow
 plotly
 pytest
+torchxrayvision==1.5.7

@@ -69,6 +69,22 @@
 
    `python -m streamlit run app.py`
 
+### DICOM 뷰어 확인
+
+1. [공개 흉부 X-ray 테스트 샘플](https://github.com/uavila/dicom-test-files/blob/main/files/gdcm-CR-MONO1-10-chest.dcm)을 내려받는다.
+2. 앱의 사이드바에서 **viewer**를 열고 **로컬 DICOM 파일 선택**에서 샘플을 고른다.
+3. 흑백 영상과 원본 크기 `440 × 440 px`가 표시되는지 확인한다.
+
+### 흉부 X-ray AI 분석
+
+1. 위의 정면 흉부 X-ray 샘플을 연 뒤 **AI 분석** 탭에서 **AI 분석 실행**을 누른다.
+2. [TorchXRayVision DenseNet-121 사전학습 모델](https://huggingface.co/torchxrayvision/densenet121-res224-all)이 CPU에서 추론한 영상 소견별 점수 18개가 표시된다. 처음 실행할 때 공식 가중치를 내려받으므로 서버에서 GitHub에 접속할 수 있어야 한다. 이후 실행에서는 내려받은 가중치를 재사용한다.
+3. 다른 파일을 선택하면 기존 점수는 지워진다. 새 파일에서 다시 **AI 분석 실행**을 누른다.
+
+모델은 CR·DX 정면(AP·PA) 흉부 X-ray를 대상으로 한다. 촬영 방향 태그가 없으면 정면 영상을 선택했는지 확인한다. AI 분석은 원본 전체 영상에서 저장 픽셀 범위로 정규화하고 흑백 방향을 맞춘 뒤, 중앙을 정사각형으로 잘라 224 × 224로 조정한다. 뷰어의 확대·Windowing·ROI·Gaussian 설정은 추론에 적용되지 않는다.
+
+공개 샘플 한 장에서 점수 반환과 표시를 확인했다. 분류 성능을 평가할 때는 팀 데이터셋에서 모델 출력과 대응하는 정답 라벨을 골라 잘 맞은 사례와 놓친 사례를 비교한다.
+
 ## 협업 규칙
 
 - main 브랜치는 안정적인 통합 버전을 유지한다.
