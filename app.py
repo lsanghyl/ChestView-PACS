@@ -100,6 +100,11 @@ with st.sidebar:
     st.write("로그인 사용자")
     st.write(user["email"])
 
+    if user["role"] == "admin":
+        st.write("권한: 관리자")
+    else:
+        st.write("권한: 일반 사용자")
+
     if st.button("로그아웃"):
         logout()
         st.rerun()
