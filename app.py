@@ -44,12 +44,13 @@ if not user:
                     try:
                         result = login(email, password)
                         set_session(result)
-                        st.rerun()
+                        
 
-                    except Exception:
-                        st.error(
-                            "로그인에 실패했습니다."
-                        )
+                    except Exception as e:
+                        st.error("로그인에 실패했습니다.")
+                        st.exception(e)
+                    else:
+                        st.rerun()
 
     with register_tab:
         with st.form("register_form"):

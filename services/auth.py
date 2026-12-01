@@ -59,5 +59,6 @@ def verify_token(id_token):
 
     return auth.verify_id_token(
         id_token,
-        check_revoked=True
+        check_revoked=True,
+        clock_skew_seconds=5
     )
