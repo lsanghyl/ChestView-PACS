@@ -1,13 +1,17 @@
 from io import StringIO
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from services.annotations import (
+    BOX_COLOR,
+    SELECTED_BOX_COLOR,
     AnnotationDataError,
     LesionCase,
     boxes_fit_image,
     dicom_path,
+    draw_lesion_boxes,
     load_lesion_cases,
     read_image_classes,
     read_lesion_boxes,
@@ -131,3 +135,43 @@ def test_boxes_fit_image():
     case = load_lesion_cases(csv(LABELS), csv(CLASSES))["two-box"]
     assert boxes_fit_image(case, 1024, 1024)
     assert not boxes_fit_image(case, 800, 1024)
+
+
+def test_draw_lesion_boxes_returns_rgb_copy():
+    image = np.zeros((200, 300), dtype=np.uint8)
+    drawn = draw_lesion_boxes(image, [ROI(50, 40, 150, 160)])
+    assert drawn.shape == (200, 300, 3)
+    assert drawn.dtype == np.uint8
+    assert not image.any()
+
+
+def test_draw_lesion_boxes_colors_border_not_interior():
+    image = np.full((200, 300), 100, dtype=np.uint8)
+    drawn = draw_lesion_boxes(image, [ROI(50, 40, 150, 160)])
+    assert tuple(drawn[120, 50]) == BOX_COLOR          # left border
+    assert tuple(drawn[120, 149]) == BOX_COLOR         # right border (exclusive edge - 1)
+    assert tuple(drawn[120, 100]) == (100, 100, 100)   # interior below the number label
+    assert tuple(drawn[10, 10]) == (100, 100, 100)     # outside
+
+
+def test_draw_lesion_boxes_highlights_selected_box():
+    image = np.zeros((200, 300), dtype=np.uint8)
+    drawn = draw_lesion_boxes(image, [ROI(10, 100, 60, 190), ROI(200, 100, 290, 190)], selected=1)
+    assert tuple(drawn[150, 10]) == BOX_COLOR
+    assert tuple(drawn[150, 200]) == SELECTED_BOX_COLOR
+
+
+def test_draw_lesion_boxes_accepts_rgb_and_no_boxes():
+    image = np.zeros((20, 30, 3), dtype=np.uint8)
+    drawn = draw_lesion_boxes(image, [])
+    np.testing.assert_array_equal(drawn, image)
+    assert drawn is not image
+
+
+@pytest.mark.parametrize(
+    "image",
+    [np.zeros((10, 10), dtype=np.float64), np.zeros((10, 10, 4), dtype=np.uint8), np.zeros((0, 0), dtype=np.uint8)],
+)
+def test_draw_lesion_boxes_rejects_invalid_images(image):
+    with pytest.raises(ValueError):
+        draw_lesion_boxes(image, [])

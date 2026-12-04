@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+import cv2
 import numpy as np
 import pandas as pd
 
@@ -11,6 +12,10 @@ LUNG_OPACITY = "Lung Opacity"
 IMAGE_CLASSES = (LUNG_OPACITY, "No Lung Opacity / Not Normal", "Normal")
 LABEL_COLUMNS = ("patientId", "x", "y", "width", "height", "Target")
 CLASS_COLUMNS = ("patientId", "class")
+
+BOX_COLOR = (255, 64, 64)
+SELECTED_BOX_COLOR = (255, 214, 0)
+LABEL_TEXT_COLOR = (0, 0, 0)
 
 CsvSource = str | Path | BinaryIO
 
@@ -117,3 +122,38 @@ def dicom_path(data_dir: str | Path, patient_id: str) -> Path:
 def boxes_fit_image(case: LesionCase, width: int, height: int) -> bool:
     """Check that every box lies inside an image of the given pixel size."""
     return all(box.right <= width and box.bottom <= height for box in case.boxes)
+
+
+def draw_lesion_boxes(
+    image: np.ndarray, boxes: tuple[ROI, ...] | list[ROI], selected: int | None = None
+) -> np.ndarray:
+    """Return an RGB copy of a uint8 grayscale or RGB image with numbered boxes.
+
+    Box numbers start at 1 in the given order. `selected` is a zero-based index
+    drawn in a highlight color. The input image is not modified.
+    """
+    if image.dtype != np.uint8 or image.ndim not in (2, 3) or image.size == 0:
+        raise ValueError("Expected a non-empty uint8 grayscale or RGB image.")
+    if image.ndim == 3 and image.shape[2] != 3:
+        raise ValueError("Expected a non-empty uint8 grayscale or RGB image.")
+
+    canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB) if image.ndim == 2 else image.copy()
+    height, width = canvas.shape[:2]
+    thickness = max(2, round(min(height, width) / 300))
+    font_scale = max(0.5, min(height, width) / 800)
+
+    for index, box in enumerate(boxes):
+        color = SELECTED_BOX_COLOR if index == selected else BOX_COLOR
+        cv2.rectangle(canvas, (box.left, box.top), (box.right - 1, box.bottom - 1), color, thickness)
+
+        label = str(index + 1)
+        (text_w, text_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+        pad = thickness
+        x0 = min(max(box.left, 0), max(0, width - text_w - 2 * pad))
+        y0 = min(max(box.top, 0), max(0, height - text_h - baseline - 2 * pad))
+        cv2.rectangle(canvas, (x0, y0), (x0 + text_w + 2 * pad, y0 + text_h + baseline + 2 * pad), color, -1)
+        cv2.putText(
+            canvas, label, (x0 + pad, y0 + pad + text_h), cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale, LABEL_TEXT_COLOR, thickness, cv2.LINE_AA,
+        )
+    return canvas
