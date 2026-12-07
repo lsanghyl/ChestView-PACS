@@ -1,4 +1,4 @@
-streamlit
+streamlit>=1.67
 firebase-admin
 requests
 pydicom
@@ -9,3 +9,4 @@ Pillow
 plotly
 pytest
 python-dotenv
+torchxrayvision==1.5.7
