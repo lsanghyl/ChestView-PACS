@@ -2,7 +2,11 @@ import streamlit as st
 import pandas as pd
 
 from services.session import require_login
-from services.cases import create_case, get_cases
+from services.cases import (
+    create_case,
+    get_cases,
+    filter_cases
+)
 from services.storage import upload_dicom, get_images
 
 user = require_login()
@@ -51,14 +55,84 @@ st.divider()
 # 케이스 목록
 st.subheader("케이스 목록")
 
+STATUS_LABELS = {
+    "all": "전체",
+    "pending": "검토 대기",
+    "in_review": "검토 중",
+    "completed": "검토 완료"
+}
+
+SORT_LABELS = {
+    "newest": "최신순",
+    "oldest": "오래된 순"
+}
+
+
+def reset_filters():
+    st.session_state["case_keyword"] = ""
+    st.session_state["case_status"] = "all"
+    st.session_state["case_modality"] = "all"
+    st.session_state["case_sort"] = "newest"
+
+
+keyword = st.text_input(
+    "케이스 검색",
+    placeholder="환자 ID 또는 케이스 제목",
+    key="case_keyword"
+)
+
+col1, col2, col3 = st.columns(3)
+
+with col1:
+    status = st.selectbox(
+        "검토 상태",
+        options=list(STATUS_LABELS.keys()),
+        format_func=lambda x: STATUS_LABELS[x],
+        key="case_status"
+    )
+
+with col2:
+    modality = st.selectbox(
+        "영상 종류",
+        options=["all", "CR", "DX"],
+        format_func=lambda x: "전체" if x == "all" else x,
+        key="case_modality"
+    )
+
+with col3:
+    sort_order = st.selectbox(
+        "정렬",
+        options=list(SORT_LABELS.keys()),
+        format_func=lambda x: SORT_LABELS[x],
+        key="case_sort"
+    )
+
+st.button(
+    "검색 조건 초기화",
+    on_click=reset_filters
+)
+
 try:
     cases = get_cases(user["id_token"])
 
-    if not cases:
-        st.info("등록된 케이스가 없습니다.")
+    filtered_cases = filter_cases(
+        cases,
+        keyword=keyword,
+        status=status,
+        modality=modality,
+        sort_order=sort_order
+    )
+
+    st.caption(
+        f"전체 {len(cases)}건 중 "
+        f"{len(filtered_cases)}건 검색됨"
+    )
+
+    if not filtered_cases:
+        st.info("검색 조건에 맞는 케이스가 없습니다.")
 
     else:
-        df = pd.DataFrame(cases)
+        df = pd.DataFrame(filtered_cases)
 
         columns = [
             "patient_id",
@@ -68,15 +142,28 @@ try:
             "created_at"
         ]
 
+        df = df[columns].copy()
+
+        df["status"] = df["status"].map(
+            lambda x: STATUS_LABELS.get(x, x)
+        )
+
+        df = df.rename(columns={
+            "patient_id": "환자 ID",
+            "title": "케이스 제목",
+            "modality": "영상 종류",
+            "status": "검토 상태",
+            "created_at": "등록 시간"
+        })
+
         st.dataframe(
-            df[columns],
+            df,
             hide_index=True,
             use_container_width=True
         )
 
-except Exception as e:
+except Exception:
     st.error("케이스 목록을 불러오지 못했습니다.")
-    st.exception(e)
 
 st.divider()
 st.subheader("케이스별 의료영상 관리")
