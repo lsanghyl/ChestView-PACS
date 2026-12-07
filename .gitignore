@@ -31,3 +31,7 @@ data/processed/*
 # OS
 .DS_Store
 Thumbs.db
+
+# Medical image datasets
+data/rsna/
+data/test/
