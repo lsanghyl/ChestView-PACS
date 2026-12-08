@@ -44,7 +44,7 @@ if not user:
                     try:
                         result = login(email, password)
                         set_session(result)
-                        
+
 
                     except Exception as e:
                         st.error("로그인에 실패했습니다.")

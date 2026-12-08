@@ -420,6 +420,6 @@ with viewer_tab:
                     comparison,
                     key="viewer_roi_comparison"
                 )
-                
+
 with analysis_tab:
     show_ai_analysis(dataset, pixels)
