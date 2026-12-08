@@ -12,6 +12,8 @@ from services.roi_widget import roi_selector
 from services.viewer_display import get_viewport, render_grayscale
 from services.xray_classifier import MODEL_WEIGHTS, load_classifier, predict_xray, prepare_xray
 from services.session import require_login
+from services.cases import get_cases
+from services.storage import get_images, get_image_path
 
 user = require_login()
 logger = logging.getLogger(__name__)
@@ -63,10 +65,101 @@ def show_ai_analysis(dataset, pixels):
 
 
 st.title("DICOM 뷰어")
-uploaded_file = st.file_uploader(
-    "로컬 DICOM 파일 선택", type=["dcm", "dicom"], on_change=change_file
+
+source_type = st.radio(
+    "영상 불러오기 방식",
+    ["등록된 영상", "로컬 파일"],
+    horizontal=True,
+    key="viewer_source_type",
+    on_change=change_file
 )
-if uploaded_file is None:
+
+id_token = user["id_token"]
+
+if source_type == "등록된 영상":
+
+    try:
+        cases = get_cases(id_token)
+    except Exception:
+        logger.exception("Failed to load cases")
+        st.error("케이스 목록을 불러오지 못했습니다.")
+        st.stop()
+
+    if not cases:
+        st.info("등록된 케이스가 없습니다.")
+        st.stop()
+
+    case_map = {
+        case["case_id"]: case
+        for case in cases
+    }
+
+    selected_case_id = st.selectbox(
+        "케이스 선택",
+        options=list(case_map.keys()),
+        format_func=lambda cid: (
+            f"{case_map[cid]['title']} | "
+            f"{case_map[cid]['patient_id']}"
+        ),
+        key="viewer_case_id",
+        on_change=change_file
+    )
+
+    try:
+        images = get_images(selected_case_id, id_token)
+    except Exception:
+        logger.exception("Failed to load images")
+        st.error("영상 목록을 불러오지 못했습니다.")
+        st.stop()
+
+    if not images:
+        st.info("해당 케이스에 등록된 영상이 없습니다.")
+        st.stop()
+
+    image_map = {
+        img["image_id"]: img
+        for img in images
+    }
+
+    selected_image_id = st.selectbox(
+        "DICOM 영상 선택",
+        options=list(image_map.keys()),
+        format_func=lambda iid: image_map[iid]["original_filename"],
+        key=f"viewer_image_{selected_case_id}",
+        on_change=change_file
+    )
+
+    try:
+        source = get_image_path(
+            selected_case_id,
+            selected_image_id,
+            id_token
+        )
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        st.error(str(exc))
+        st.stop()
+    except Exception:
+        logger.exception("Failed to resolve image path")
+        st.error("저장된 영상을 불러오지 못했습니다.")
+        st.stop()
+
+else:
+
+    uploaded_file = st.file_uploader(
+        "로컬 DICOM 파일 선택",
+        type=["dcm", "dicom"],
+        on_change=change_file
+    )
+
+    if uploaded_file is None:
+        st.stop()
+
+    source = uploaded_file
+
+try:
+    dataset, pixels = read_dicom(source)
+except DicomReadError as exc:
+    st.error(str(exc))
     st.stop()
 
 try:

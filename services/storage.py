@@ -122,3 +122,29 @@ def get_images(case_id, id_token):
     )
 
     return [doc.to_dict() for doc in docs]
+
+def get_image_path(case_id, image_id, id_token):
+
+    # 1. 영상 조회 및 접근 권한 검사
+    images = get_images(case_id, id_token)
+
+    image = next(
+        (img for img in images if img["image_id"] == image_id),
+        None
+    )
+
+    if image is None:
+        raise ValueError("존재하지 않는 영상입니다.")
+
+    # 2. 저장된 파일 경로 확인
+    file_path = (BASE_DIR / image["file_path"]).resolve()
+
+    # 3. 허용된 저장 경로인지 검사
+    if not file_path.is_relative_to(DATA_DIR.resolve()):
+        raise PermissionError("허용되지 않은 파일 경로입니다.")
+
+    # 4. 실제 파일 존재 여부 확인
+    if not file_path.is_file():
+        raise FileNotFoundError("저장된 DICOM 파일을 찾을 수 없습니다.")
+
+    return file_path
