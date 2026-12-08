@@ -15,6 +15,7 @@ from services.session import require_login
 from services.cases import get_cases
 from services.storage import get_images, get_image_path
 from algorithms.clahe import apply_clahe
+from algorithms.canny import canny_edges
 
 user = require_login()
 logger = logging.getLogger(__name__)
@@ -163,12 +164,6 @@ except DicomReadError as exc:
     st.error(str(exc))
     st.stop()
 
-try:
-    dataset, pixels = read_dicom(uploaded_file)
-except DicomReadError as exc:
-    st.error(str(exc))
-    st.stop()
-
 viewer_tab, analysis_tab = st.tabs(["영상 뷰어", "AI 분석"])
 with viewer_tab:
     height, width = pixels.shape
@@ -202,72 +197,93 @@ with viewer_tab:
     display = render_grayscale(intensities, center, window_width, brightness, inverted)
 
     algorithm = st.selectbox(
-    "영상처리 알고리즘",
-    ["없음", "Gaussian Filter", "CLAHE"],
-    key="viewer_algorithm"
-)
-
-if algorithm == "Gaussian Filter":
-    sigma = st.slider(
-        "가우시안 표준편차 σ (px)",
-        0.25, 5.0, 0.75, 0.25
+        "영상처리 알고리즘",
+        ["없음", "Gaussian Filter", "CLAHE", "Canny Edge Detection"],
+        key="viewer_algorithm"
     )
 
-    kernel_size = gaussian_kernel_size(sigma)
-    st.caption(f"커널 크기 · {kernel_size} × {kernel_size} px")
-
-elif algorithm == "CLAHE":
-    clip_limit = st.slider(
-        "Clip Limit",
-        0.5, 10.0, 2.0, 0.5
-    )
-
-    tile_size = st.selectbox(
-        "Tile Grid Size",
-        [2, 4, 8, 16, 32],
-        index=2,
-        format_func=lambda x: f"{x} × {x}"
-    )
+    if algorithm == "Gaussian Filter":
+        sigma = st.slider(
+            "가우시안 표준편차 σ (px)",
+            0.25, 5.0, 0.75, 0.25
+        )
+        kernel_size = gaussian_kernel_size(sigma)
         st.caption(f"커널 크기 · {kernel_size} × {kernel_size} px")
+
+    elif algorithm == "CLAHE":
+        clip_limit = st.slider(
+            "Clip Limit",
+            0.5, 10.0, 2.0, 0.5
+        )
+        tile_size = st.selectbox(
+            "Tile Grid Size",
+            [2, 4, 8, 16, 32],
+            index=2,
+            format_func=lambda x: f"{x} × {x}"
+        )
+
+    elif algorithm == "Canny Edge Detection":
+        low_threshold, high_threshold = st.slider(
+            "Canny Threshold",
+            min_value=0,
+            max_value=255,
+            value=(50, 150),
+            step=5
+        )
+
+        canny_sigma = st.slider(
+            "Gaussian Sigma (px)",
+            min_value=0.0,
+            max_value=5.0,
+            value=1.0,
+            step=0.25
+        )
+
+        st.caption("Sigma가 0이면 Gaussian 전처리를 생략합니다.")
 
     viewport = get_viewport(width, height, zoom, pan_x, pan_y)
     roi = st.session_state.get("viewer_roi")
     st.caption("영상 위를 드래그해 사각형 ROI를 선택하세요.")
     if algorithm != "없음":
+        original_col, filtered_col = st.columns(2)
+        original_col.markdown("**원본**")
 
-    original_col, filtered_col = st.columns(2)
-    original_col.markdown("**원본**")
+        with filtered_col:
+            st.markdown(f"**{algorithm} 결과**")
 
-    with filtered_col:
-        st.markdown(f"**{algorithm} 결과**")
+            if algorithm == "Gaussian Filter":
+                filtered = gaussian_filter(intensities, sigma)
 
-        if algorithm == "Gaussian Filter":
+                filtered_display = render_grayscale(
+                    filtered,
+                    center,
+                    window_width,
+                    brightness,
+                    inverted
+                )
 
-            filtered = gaussian_filter(intensities, sigma)
+            elif algorithm == "CLAHE":
+                filtered_display = apply_clahe(
+                    display,
+                    clip_limit=clip_limit,
+                    tile_grid_size=(tile_size, tile_size)
+                )
 
-            filtered_display = render_grayscale(
-                filtered,
-                center,
-                window_width,
-                brightness,
-                inverted
+            elif algorithm == "Canny Edge Detection":
+                filtered_display = canny_edges(
+                    intensities,
+                    low_threshold=low_threshold,
+                    high_threshold=high_threshold,
+                    sigma=canny_sigma
+                )
+
+            st.image(
+                viewport.render(filtered_display),
+                width="content"
             )
 
-        elif algorithm == "CLAHE":
-
-            filtered_display = apply_clahe(
-                display,
-                clip_limit=clip_limit,
-                tile_grid_size=(tile_size, tile_size)
-            )
-
-        st.image(
-            viewport.render(filtered_display),
-            width="content"
-        )
-
-else:
-    original_col = st.container()
+    else:
+        original_col = st.container()
 
     with original_col:
         drag = roi_selector(viewport.render(display), project_roi(viewport, roi) if roi else None)
