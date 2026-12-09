@@ -35,30 +35,34 @@ def change_file():
     st.session_state.pop("viewer_ai_scores", None)
 
 
-def show_ai_analysis(dataset, pixels):
+def show_ai_analysis(dataset, pixels, original_preview):
     st.subheader("AI 분석")
     st.caption(f"TorchXRayVision {MODEL_WEIGHTS} · 정면 흉부 X-ray 다중 라벨 분류")
-    if st.button("AI 분석 실행"):
-        st.session_state.pop("viewer_ai_scores", None)
-        try:
-            image = prepare_xray(dataset, pixels)
-        except (TypeError, ValueError) as exc:
-            st.error(str(exc))
-        else:
-            try:
-                with st.spinner("AI 모델이 영상을 분석하는 중입니다."):
-                    st.session_state["viewer_ai_scores"] = predict_xray(get_classifier(), image)
-            except Exception:
-                logger.exception("Chest X-ray inference failed")
-                st.error("AI 분석을 완료하지 못했습니다. 모델 설치와 가중치 다운로드 상태를 확인하세요.")
+    preview_col, results_col = st.columns([1, 2])
+    preview_col.image(original_preview, caption="원본 영상", width="stretch")
 
-    scores = st.session_state.get("viewer_ai_scores")
-    if scores is not None:
-        st.caption("교육용 모델 예측 점수입니다. 실제 진단에는 사용하지 않습니다.")
-        st.table({
-            "영상 소견": [label for label, _ in scores],
-            "모델 예측 점수": [f"{score:.3f}" for _, score in scores],
-        })
+    with results_col:
+        if st.button("AI 분석 실행"):
+            st.session_state.pop("viewer_ai_scores", None)
+            try:
+                image = prepare_xray(dataset, pixels)
+            except (TypeError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                try:
+                    with st.spinner("AI 모델이 영상을 분석하는 중입니다."):
+                        st.session_state["viewer_ai_scores"] = predict_xray(get_classifier(), image)
+                except Exception:
+                    logger.exception("Chest X-ray inference failed")
+                    st.error("AI 분석을 완료하지 못했습니다. 모델 설치와 가중치 다운로드 상태를 확인하세요.")
+
+        scores = st.session_state.get("viewer_ai_scores")
+        if scores is not None:
+            st.caption("교육용 모델 예측 점수입니다. 실제 진단에는 사용하지 않습니다.")
+            st.table({
+                "영상 소견": [label for label, _ in scores],
+                "모델 예측 점수": [f"{score:.3f}" for _, score in scores],
+            })
 
 
 st.title("DICOM 뷰어")
@@ -153,4 +157,7 @@ with viewer_tab:
         st.plotly_chart(histogram, key="viewer_roi_histogram")
 
 with analysis_tab:
-    show_ai_analysis(dataset, pixels)
+    original_preview = render_grayscale(
+        intensities, (minimum + maximum) / 2, max(0.01, maximum - minimum), 0, inverted
+    )
+    show_ai_analysis(dataset, pixels, original_preview)
