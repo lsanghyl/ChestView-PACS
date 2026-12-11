@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import cv2
@@ -19,8 +20,12 @@ from services.annotations import (
 from services.dicom_utils import DicomReadError, read_dicom
 from services.roi import roi_statistics
 from services.viewer_display import render_grayscale
+from services.xray_classifier import MODEL_WEIGHTS, load_classifier, predict_xray, prepare_xray
 
 user = require_login()
+logger = logging.getLogger(__name__)
+get_classifier = st.cache_resource(show_spinner=False)(load_classifier)
+AI_RESULT_KEY = "review_ai_lung_opacity"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "rsna"
 LABELS_CSV = DATA_DIR / "review_labels.csv"
 CLASSES_CSV = DATA_DIR / "review_classes.csv"
@@ -55,10 +60,41 @@ def available_patient_ids(cases):
 
 def clear_selection():
     st.session_state.pop("review_box", None)
+    st.session_state.pop(AI_RESULT_KEY, None)
+
+
+def show_ai_comparison(dataset, pixels, image_key):
+    st.subheader("AI 영상 분석")
+    st.caption(f"TorchXRayVision {MODEL_WEIGHTS} · 선택한 흉부 X-ray 전체를 분석합니다.")
+    result = st.session_state.get(AI_RESULT_KEY)
+    if result is not None and result[0] != image_key:
+        st.session_state.pop(AI_RESULT_KEY)
+        result = None
+
+    if st.button("선택 영상 AI 분석 실행", key="review_run_ai"):
+        st.session_state.pop(AI_RESULT_KEY, None)
+        result = None
+        try:
+            model_input = prepare_xray(dataset, pixels)
+        except (TypeError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            try:
+                with st.spinner("AI 모델이 선택 영상을 분석하는 중입니다."):
+                    scores = dict(predict_xray(get_classifier(), model_input))
+                    result = (image_key, scores["Lung Opacity"])
+                    st.session_state[AI_RESULT_KEY] = result
+            except Exception:
+                logger.exception("Review AI inference failed")
+                st.error("AI 분석을 완료하지 못했습니다. 모델과 가중치 상태를 확인하세요.")
+
+    if result is not None:
+        st.metric("AI · Lung Opacity 점수", f"{result[1]:.3f}")
+        st.caption("영상 전체의 모델 점수입니다. 실제 진단에는 사용하지 않습니다.")
 
 
 st.title("영상 검토")
-st.caption("RSNA Pneumonia Detection 데이터셋의 폐렴 의심 영역(Bounding Box)을 확인합니다.")
+st.caption("선택한 영상의 AI 점수를 확인한 뒤 RSNA 참고 주석과 대조합니다.")
 
 if not (LABELS_CSV.exists() and CLASSES_CSV.exists()):
     st.info("data/rsna/에 검토용 CSV 파일을 넣어 주세요.")
@@ -123,6 +159,8 @@ try:
 except (DicomReadError, OSError, ValueError, PermissionError) as exc:
     st.error(str(exc))
     st.stop()
+
+show_ai_comparison(dataset, pixels, (user["uid"], case_id, image["image_id"]))
 
 height, width = pixels.shape
 if not boxes_fit_image(case, width, height):
