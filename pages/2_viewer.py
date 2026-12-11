@@ -40,6 +40,66 @@ def change_file():
     st.session_state.pop("viewer_ai_scores", None)
 
 
+def show_roi_intensity_comparison(original, processed, result_label, axis_label, *, limits=None):
+    regions = (original, processed)
+    edges = np.histogram_bin_edges(
+        np.concatenate([region.ravel() for region in regions]), bins=32, range=limits
+    )
+    counts = [np.histogram(region, bins=edges)[0] for region in regions]
+    y_max = max(count.max() for count in counts) * 1.05
+    original_std = float(original.std())
+
+    for index, (column, label, region, frequencies, color) in enumerate(zip(
+        st.columns(2), ("원본", result_label),
+        regions, counts, ("#4C78A8", "#2A9D8F"),
+    )):
+        with column:
+            st.markdown(f"**{label}**")
+            st.metric("평균 밝기", f"{region.mean():,.2f}")
+            deviation = float(region.std())
+            st.metric(
+                "픽셀 강도 표준편차", f"{deviation:,.2f}",
+                delta=f"{deviation - original_std:+.2f}" if index else None,
+                delta_color="off",
+            )
+            histogram = go.Figure(go.Bar(
+                x=(edges[:-1] + edges[1:]) / 2,
+                y=frequencies,
+                width=np.diff(edges),
+                marker_color=color,
+            ))
+            histogram.update_layout(
+                xaxis_title=axis_label,
+                yaxis_title="픽셀 수",
+                xaxis_range=[edges[0], edges[-1]],
+                yaxis_range=[0, y_max],
+                height=280,
+                margin=dict(l=12, r=12, t=12, b=12),
+            )
+            st.plotly_chart(histogram, key=f"viewer_roi_intensity_{index}")
+
+
+def show_canny_roi_analysis(original, edges):
+    original_col, edges_col = st.columns(2)
+    original_col.image(original, caption="선택 영역 원본")
+    edges_col.image(edges, caption="선택 영역 Canny 경계")
+
+    edge_count = int(np.count_nonzero(edges))
+    total_count = edges.size
+    total_col, count_col, ratio_col = st.columns(3)
+    total_col.metric("전체 픽셀", f"{total_count:,}")
+    count_col.metric("경계 픽셀", f"{edge_count:,}")
+    ratio_col.metric("경계 비율", f"{edge_count / total_count:.2%}")
+
+    histogram = go.Figure(go.Bar(
+        x=["경계", "비경계"],
+        y=[edge_count, total_count - edge_count],
+        marker_color=["#2A9D8F", "#A9B8C8"],
+    ))
+    histogram.update_layout(yaxis_title="픽셀 수", height=250, margin=dict(l=12, r=12, t=12, b=12))
+    st.plotly_chart(histogram, key="viewer_roi_edge_histogram")
+
+
 def show_ai_analysis(dataset, pixels, original_preview):
     st.subheader("AI 분석")
     st.caption(f"TorchXRayVision {MODEL_WEIGHTS} · 정면 흉부 X-ray 다중 라벨 분류")
@@ -320,127 +380,37 @@ with viewer_tab:
         st.write(f"ROI 좌상단 (x, y, 0부터 시작) · ({roi.left}, {roi.top})")
         st.write(f"ROI 크기 (가로 × 세로) · {roi.width} × {roi.height} px")
 
-        stats = roi_statistics(pixels, roi)
-        mean_col, variance_col = st.columns(2)
-        mean_col.metric("평균", f"{stats.mean:,.2f}")
-        variance_col.metric("분산 (모분산)", f"{stats.variance:,.2f}")
-        histogram = go.Figure(go.Bar(
-            x=(stats.edges[:-1] + stats.edges[1:]) / 2,
-            y=stats.counts,
-            width=np.diff(stats.edges),
-        ))
-        histogram.update_layout(xaxis_title="원본 픽셀 값", yaxis_title="픽셀 수", height=280)
-        st.plotly_chart(histogram, key="viewer_roi_histogram")
-        if algorithm != "없음":
-            st.divider()
-            st.subheader("ROI 처리 전후 비교")
+        bounds = np.s_[roi.top:roi.bottom, roi.left:roi.right]
 
-            original_roi = display[
-                roi.top:roi.bottom,
-                roi.left:roi.right
-            ]
+        if algorithm == "Gaussian Filter":
+            st.subheader("Gaussian 평활화 전후")
+            st.caption("같은 ROI의 픽셀 강도를 비교합니다. 표준편차에는 잡음과 영상 구조의 밝기 차이가 함께 반영됩니다.")
+            show_roi_intensity_comparison(
+                intensities[bounds], filtered[bounds], f"Gaussian 적용 후 (σ {sigma:g} px)", "픽셀 강도"
+            )
+        elif algorithm == "CLAHE":
+            st.subheader("CLAHE 대비 향상 전후")
+            st.caption("CLAHE에 입력한 0~255 표시 밝기와 처리 결과를 동일한 축에서 비교합니다.")
+            show_roi_intensity_comparison(
+                display[bounds], filtered_display[bounds], "CLAHE 적용 후", "표시 밝기 (0~255)", limits=(0, 255)
+            )
+        elif algorithm == "Canny Edge Detection":
+            st.subheader("Canny 경계 검출")
+            st.caption("흰색은 검출된 경계입니다. 경계 비율은 선택 영역에서 경계 픽셀이 차지하는 비율입니다.")
+            show_canny_roi_analysis(display[bounds], filtered_display[bounds])
+        else:
+            stats = roi_statistics(pixels, roi)
+            mean_col, variance_col = st.columns(2)
+            mean_col.metric("평균", f"{stats.mean:,.2f}")
+            variance_col.metric("분산 (모분산)", f"{stats.variance:,.2f}")
+            histogram = go.Figure(go.Bar(
+                x=(stats.edges[:-1] + stats.edges[1:]) / 2,
+                y=stats.counts,
+                width=np.diff(stats.edges),
+            ))
+            histogram.update_layout(xaxis_title="원본 픽셀 값", yaxis_title="픽셀 수", height=280)
+            st.plotly_chart(histogram, key="viewer_roi_histogram")
 
-            processed_roi = filtered_display[
-                roi.top:roi.bottom,
-                roi.left:roi.right
-            ]
-
-            if algorithm == "Canny Edge Detection":
-                edge_count = int(np.count_nonzero(processed_roi))
-                total_count = processed_roi.size
-                edge_ratio = edge_count / total_count * 100
-
-                col1, col2, col3 = st.columns(3)
-
-                col1.metric("전체 픽셀 수", f"{total_count:,}")
-                col2.metric("경계 픽셀 수", f"{edge_count:,}")
-                col3.metric("경계 검출 비율", f"{edge_ratio:.2f}%")
-
-                edge_histogram = go.Figure(go.Bar(
-                    x=["비경계", "경계"],
-                    y=[total_count - edge_count, edge_count]
-                ))
-
-                edge_histogram.update_layout(
-                    xaxis_title="픽셀 유형",
-                    yaxis_title="픽셀 수",
-                    height=300
-                )
-
-                st.plotly_chart(
-                    edge_histogram,
-                    key="viewer_roi_edge_histogram"
-                )
-
-            else:
-                st.caption("동일한 0~255 표시 픽셀값 기준 비교")
-
-                original_mean = float(original_roi.mean())
-                processed_mean = float(processed_roi.mean())
-
-                original_var = float(original_roi.var())
-                processed_var = float(processed_roi.var())
-
-                original_std = float(original_roi.std())
-                processed_std = float(processed_roi.std())
-
-                st.table({
-                    "통계 항목": ["평균", "분산", "표준편차"],
-                    "원본": [
-                        f"{original_mean:.2f}",
-                        f"{original_var:.2f}",
-                        f"{original_std:.2f}"
-                    ],
-                    "처리 후": [
-                        f"{processed_mean:.2f}",
-                        f"{processed_var:.2f}",
-                        f"{processed_std:.2f}"
-                    ],
-                    "변화량": [
-                        f"{processed_mean - original_mean:+.2f}",
-                        f"{processed_var - original_var:+.2f}",
-                        f"{processed_std - original_std:+.2f}"
-                    ]
-                })
-
-                bins = np.arange(257)
-
-                original_counts, _ = np.histogram(
-                    original_roi, bins=bins
-                )
-
-                processed_counts, _ = np.histogram(
-                    processed_roi, bins=bins
-                )
-
-                comparison = go.Figure()
-
-                comparison.add_trace(go.Scatter(
-                    x=np.arange(256),
-                    y=original_counts,
-                    mode="lines",
-                    name="원본"
-                ))
-
-                comparison.add_trace(go.Scatter(
-                    x=np.arange(256),
-                    y=processed_counts,
-                    mode="lines",
-                    name="처리 후"
-                ))
-
-                comparison.update_layout(
-                    title="ROI 처리 전후 히스토그램",
-                    xaxis_title="픽셀 값 (0~255)",
-                    yaxis_title="픽셀 수",
-                    height=350,
-                    xaxis_range=[0, 255]
-                )
-
-                st.plotly_chart(
-                    comparison,
-                    key="viewer_roi_comparison"
-                )
 
 with analysis_tab:
     original_preview = render_grayscale(
