@@ -4,6 +4,8 @@ import cv2
 import numpy as np
 import streamlit as st
 from services.session import require_login
+from services.cases import get_cases as get_registered_cases
+from services.storage import get_images, get_image_path
 from pydicom.pixels import apply_modality_lut
 
 from algorithms.canny import canny_edges
@@ -11,7 +13,6 @@ from services.annotations import (
     IMAGE_CLASSES,
     AnnotationDataError,
     boxes_fit_image,
-    dicom_path,
     draw_lesion_boxes,
     load_lesion_cases,
 )
@@ -20,9 +21,9 @@ from services.roi import roi_statistics
 from services.viewer_display import render_grayscale
 
 user = require_login()
-DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "originals"
-LABELS_CSV = DATA_DIR / "stage_2_train_labels.csv"
-CLASSES_CSV = DATA_DIR / "stage_2_detailed_class_info.csv"
+DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "rsna"
+LABELS_CSV = DATA_DIR / "review_labels.csv"
+CLASSES_CSV = DATA_DIR / "review_classes.csv"
 EDGE_COLOR = (0, 230, 255)
 CLASS_NAMES = {
     "Lung Opacity": "폐렴 의심 음영 (Lung Opacity)",
@@ -41,10 +42,15 @@ def get_cases(labels_mtime: float, classes_mtime: float):
     return load_lesion_cases(LABELS_CSV, CLASSES_CSV)
 
 
-def available_patient_ids(cases) -> list[str]:
-    """Local DICOMs that have CSV rows, images with more boxes first."""
-    ids = [path.stem for path in DATA_DIR.glob("*.dcm") if path.stem in cases]
-    return sorted(ids, key=lambda pid: (-len(cases[pid].boxes), pid))
+def available_patient_ids(cases):
+    registered = {}
+
+    for item in get_registered_cases(user["id_token"]):
+        patient_id = item.get("patient_id")
+        if patient_id in cases:
+            registered[patient_id] = item["case_id"]
+
+    return registered
 
 
 def clear_selection():
@@ -55,21 +61,26 @@ st.title("영상 검토")
 st.caption("RSNA Pneumonia Detection 데이터셋의 폐렴 의심 영역(Bounding Box)을 확인합니다.")
 
 if not (LABELS_CSV.exists() and CLASSES_CSV.exists()):
-    st.info(
-        "`data/originals/`에 `stage_2_train_labels.csv`와 "
-        "`stage_2_detailed_class_info.csv`를 넣어 주세요."
-    )
+    st.info("data/rsna/에 검토용 CSV 파일을 넣어 주세요.")
     st.stop()
 
 try:
-    cases = get_cases(LABELS_CSV.stat().st_mtime, CLASSES_CSV.stat().st_mtime)
-except AnnotationDataError as exc:
-    st.error(str(exc))
+    cases = get_cases(
+        LABELS_CSV.stat().st_mtime,
+        CLASSES_CSV.stat().st_mtime
+    )
+    registered = available_patient_ids(cases)
+except Exception:
+    st.error("케이스 또는 병변 정보를 조회하지 못했습니다.")
     st.stop()
 
-patient_ids = available_patient_ids(cases)
+patient_ids = sorted(
+    registered,
+    key=lambda pid: (-len(cases[pid].boxes), pid)
+)
+
 if not patient_ids:
-    st.info("`data/originals/`에 `stage_2_train_images`의 DICOM 파일(`<patientId>.dcm`)을 넣어 주세요.")
+    st.info("등록된 RSNA 영상이 없습니다.")
     st.stop()
 
 class_filter = st.multiselect(
@@ -89,9 +100,27 @@ patient_id = st.selectbox(
 case = cases[patient_id]
 
 try:
-    dataset, pixels = read_dicom(dicom_path(DATA_DIR, patient_id))
+    case_id = registered[patient_id]
+    images = get_images(case_id, user["id_token"])
+
+    image = next(
+        (
+            img for img in images
+            if img.get("original_filename") == f"{patient_id}.dcm"
+        ),
+        None
+    )
+
+    if image is None:
+        st.warning("해당 환자의 RSNA 등록 영상이 없습니다.")
+        st.stop()
+
+    source = get_image_path(
+        case_id, image["image_id"], user["id_token"]
+    )
+    dataset, pixels = read_dicom(source)
     intensities = apply_modality_lut(pixels, dataset)
-except DicomReadError as exc:
+except (DicomReadError, OSError, ValueError, PermissionError) as exc:
     st.error(str(exc))
     st.stop()
 
