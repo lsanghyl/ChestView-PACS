@@ -3,6 +3,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import streamlit as st
+from services.session import require_login
 from pydicom.pixels import apply_modality_lut
 
 from algorithms.canny import canny_edges
@@ -18,6 +19,7 @@ from services.dicom_utils import DicomReadError, read_dicom
 from services.roi import roi_statistics
 from services.viewer_display import render_grayscale
 
+user = require_login()
 DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "originals"
 LABELS_CSV = DATA_DIR / "stage_2_train_labels.csv"
 CLASSES_CSV = DATA_DIR / "stage_2_detailed_class_info.csv"

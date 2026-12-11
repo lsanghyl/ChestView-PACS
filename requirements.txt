@@ -8,4 +8,5 @@ pandas
 Pillow
 plotly
 pytest
+python-dotenv
 torchxrayvision==1.5.7

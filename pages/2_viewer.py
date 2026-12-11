@@ -11,8 +11,13 @@ from services.roi import project_roi, roi_statistics, select_roi
 from services.roi_widget import roi_selector
 from services.viewer_display import get_viewport, render_grayscale
 from services.xray_classifier import MODEL_WEIGHTS, load_classifier, predict_xray, prepare_xray
+from services.session import require_login
+from services.cases import get_cases
+from services.storage import get_images, get_image_path
+from algorithms.clahe import apply_clahe
+from algorithms.canny import canny_edges
 
-
+user = require_login()
 logger = logging.getLogger(__name__)
 get_classifier = st.cache_resource(show_spinner=False)(load_classifier)
 
@@ -62,14 +67,99 @@ def show_ai_analysis(dataset, pixels):
 
 
 st.title("DICOM 뷰어")
-uploaded_file = st.file_uploader(
-    "로컬 DICOM 파일 선택", type=["dcm", "dicom"], on_change=change_file
+
+source_type = st.radio(
+    "영상 불러오기 방식",
+    ["등록된 영상", "로컬 파일"],
+    horizontal=True,
+    key="viewer_source_type",
+    on_change=change_file
 )
-if uploaded_file is None:
-    st.stop()
+
+id_token = user["id_token"]
+
+if source_type == "등록된 영상":
+
+    try:
+        cases = get_cases(id_token)
+    except Exception:
+        logger.exception("Failed to load cases")
+        st.error("케이스 목록을 불러오지 못했습니다.")
+        st.stop()
+
+    if not cases:
+        st.info("등록된 케이스가 없습니다.")
+        st.stop()
+
+    case_map = {
+        case["case_id"]: case
+        for case in cases
+    }
+
+    selected_case_id = st.selectbox(
+        "케이스 선택",
+        options=list(case_map.keys()),
+        format_func=lambda cid: (
+            f"{case_map[cid]['title']} | "
+            f"{case_map[cid]['patient_id']}"
+        ),
+        key="viewer_case_id",
+        on_change=change_file
+    )
+
+    try:
+        images = get_images(selected_case_id, id_token)
+    except Exception:
+        logger.exception("Failed to load images")
+        st.error("영상 목록을 불러오지 못했습니다.")
+        st.stop()
+
+    if not images:
+        st.info("해당 케이스에 등록된 영상이 없습니다.")
+        st.stop()
+
+    image_map = {
+        img["image_id"]: img
+        for img in images
+    }
+
+    selected_image_id = st.selectbox(
+        "DICOM 영상 선택",
+        options=list(image_map.keys()),
+        format_func=lambda iid: image_map[iid]["original_filename"],
+        key=f"viewer_image_{selected_case_id}",
+        on_change=change_file
+    )
+
+    try:
+        source = get_image_path(
+            selected_case_id,
+            selected_image_id,
+            id_token
+        )
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        st.error(str(exc))
+        st.stop()
+    except Exception:
+        logger.exception("Failed to resolve image path")
+        st.error("저장된 영상을 불러오지 못했습니다.")
+        st.stop()
+
+else:
+
+    uploaded_file = st.file_uploader(
+        "로컬 DICOM 파일 선택",
+        type=["dcm", "dicom"],
+        on_change=change_file
+    )
+
+    if uploaded_file is None:
+        st.stop()
+
+    source = uploaded_file
 
 try:
-    dataset, pixels = read_dicom(uploaded_file)
+    dataset, pixels = read_dicom(source)
 except DicomReadError as exc:
     st.error(str(exc))
     st.stop()
@@ -106,23 +196,92 @@ with viewer_tab:
     inverted = dataset.PhotometricInterpretation == "MONOCHROME1"
     display = render_grayscale(intensities, center, window_width, brightness, inverted)
 
-    compare_gaussian = st.toggle("Gaussian Filter 전후 비교", key="viewer_gaussian_enabled")
-    if compare_gaussian:
-        sigma = st.slider("가우시안 표준편차 σ (px)", 0.25, 5.0, 0.75, 0.25)
+    algorithm = st.selectbox(
+        "영상처리 알고리즘",
+        ["없음", "Gaussian Filter", "CLAHE", "Canny Edge Detection"],
+        key="viewer_algorithm"
+    )
+
+    if algorithm == "Gaussian Filter":
+        sigma = st.slider(
+            "가우시안 표준편차 σ (px)",
+            0.25, 5.0, 0.75, 0.25
+        )
         kernel_size = gaussian_kernel_size(sigma)
         st.caption(f"커널 크기 · {kernel_size} × {kernel_size} px")
+
+    elif algorithm == "CLAHE":
+        clip_limit = st.slider(
+            "Clip Limit",
+            0.5, 10.0, 2.0, 0.5
+        )
+        tile_size = st.selectbox(
+            "Tile Grid Size",
+            [2, 4, 8, 16, 32],
+            index=2,
+            format_func=lambda x: f"{x} × {x}"
+        )
+
+    elif algorithm == "Canny Edge Detection":
+        low_threshold, high_threshold = st.slider(
+            "Canny Threshold",
+            min_value=0,
+            max_value=255,
+            value=(50, 150),
+            step=5
+        )
+
+        canny_sigma = st.slider(
+            "Gaussian Sigma (px)",
+            min_value=0.0,
+            max_value=5.0,
+            value=1.0,
+            step=0.25
+        )
+
+        st.caption("Sigma가 0이면 Gaussian 전처리를 생략합니다.")
 
     viewport = get_viewport(width, height, zoom, pan_x, pan_y)
     roi = st.session_state.get("viewer_roi")
     st.caption("영상 위를 드래그해 사각형 ROI를 선택하세요.")
-    if compare_gaussian:
+    if algorithm != "없음":
         original_col, filtered_col = st.columns(2)
         original_col.markdown("**원본**")
+
         with filtered_col:
-            st.markdown("**Gaussian Filter 결과**")
-            filtered = gaussian_filter(intensities, sigma)
-            filtered_display = render_grayscale(filtered, center, window_width, brightness, inverted)
-            st.image(viewport.render(filtered_display), width="content")
+            st.markdown(f"**{algorithm} 결과**")
+
+            if algorithm == "Gaussian Filter":
+                filtered = gaussian_filter(intensities, sigma)
+
+                filtered_display = render_grayscale(
+                    filtered,
+                    center,
+                    window_width,
+                    brightness,
+                    inverted
+                )
+
+            elif algorithm == "CLAHE":
+                filtered_display = apply_clahe(
+                    display,
+                    clip_limit=clip_limit,
+                    tile_grid_size=(tile_size, tile_size)
+                )
+
+            elif algorithm == "Canny Edge Detection":
+                filtered_display = canny_edges(
+                    intensities,
+                    low_threshold=low_threshold,
+                    high_threshold=high_threshold,
+                    sigma=canny_sigma
+                )
+
+            st.image(
+                viewport.render(filtered_display),
+                width="content"
+            )
+
     else:
         original_col = st.container()
 
@@ -151,6 +310,116 @@ with viewer_tab:
         ))
         histogram.update_layout(xaxis_title="원본 픽셀 값", yaxis_title="픽셀 수", height=280)
         st.plotly_chart(histogram, key="viewer_roi_histogram")
+        if algorithm != "없음":
+            st.divider()
+            st.subheader("ROI 처리 전후 비교")
+
+            original_roi = display[
+                roi.top:roi.bottom,
+                roi.left:roi.right
+            ]
+
+            processed_roi = filtered_display[
+                roi.top:roi.bottom,
+                roi.left:roi.right
+            ]
+
+            if algorithm == "Canny Edge Detection":
+                edge_count = int(np.count_nonzero(processed_roi))
+                total_count = processed_roi.size
+                edge_ratio = edge_count / total_count * 100
+
+                col1, col2, col3 = st.columns(3)
+
+                col1.metric("전체 픽셀 수", f"{total_count:,}")
+                col2.metric("경계 픽셀 수", f"{edge_count:,}")
+                col3.metric("경계 검출 비율", f"{edge_ratio:.2f}%")
+
+                edge_histogram = go.Figure(go.Bar(
+                    x=["비경계", "경계"],
+                    y=[total_count - edge_count, edge_count]
+                ))
+
+                edge_histogram.update_layout(
+                    xaxis_title="픽셀 유형",
+                    yaxis_title="픽셀 수",
+                    height=300
+                )
+
+                st.plotly_chart(
+                    edge_histogram,
+                    key="viewer_roi_edge_histogram"
+                )
+
+            else:
+                st.caption("동일한 0~255 표시 픽셀값 기준 비교")
+
+                original_mean = float(original_roi.mean())
+                processed_mean = float(processed_roi.mean())
+
+                original_var = float(original_roi.var())
+                processed_var = float(processed_roi.var())
+
+                original_std = float(original_roi.std())
+                processed_std = float(processed_roi.std())
+
+                st.table({
+                    "통계 항목": ["평균", "분산", "표준편차"],
+                    "원본": [
+                        f"{original_mean:.2f}",
+                        f"{original_var:.2f}",
+                        f"{original_std:.2f}"
+                    ],
+                    "처리 후": [
+                        f"{processed_mean:.2f}",
+                        f"{processed_var:.2f}",
+                        f"{processed_std:.2f}"
+                    ],
+                    "변화량": [
+                        f"{processed_mean - original_mean:+.2f}",
+                        f"{processed_var - original_var:+.2f}",
+                        f"{processed_std - original_std:+.2f}"
+                    ]
+                })
+
+                bins = np.arange(257)
+
+                original_counts, _ = np.histogram(
+                    original_roi, bins=bins
+                )
+
+                processed_counts, _ = np.histogram(
+                    processed_roi, bins=bins
+                )
+
+                comparison = go.Figure()
+
+                comparison.add_trace(go.Scatter(
+                    x=np.arange(256),
+                    y=original_counts,
+                    mode="lines",
+                    name="원본"
+                ))
+
+                comparison.add_trace(go.Scatter(
+                    x=np.arange(256),
+                    y=processed_counts,
+                    mode="lines",
+                    name="처리 후"
+                ))
+
+                comparison.update_layout(
+                    title="ROI 처리 전후 히스토그램",
+                    xaxis_title="픽셀 값 (0~255)",
+                    yaxis_title="픽셀 수",
+                    height=350,
+                    xaxis_range=[0, 255]
+                )
+
+                st.plotly_chart(
+                    comparison,
+                    key="viewer_roi_comparison"
+                )
 
 with analysis_tab:
     show_ai_analysis(dataset, pixels)
