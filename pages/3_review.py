@@ -25,7 +25,7 @@ from services.xray_classifier import MODEL_WEIGHTS, load_classifier, predict_xra
 user = require_login()
 logger = logging.getLogger(__name__)
 get_classifier = st.cache_resource(show_spinner=False)(load_classifier)
-AI_RESULT_KEY = "review_ai_lung_opacity"
+AI_RESULT_KEY = "review_ai_scores"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "rsna"
 LABELS_CSV = DATA_DIR / "review_labels.csv"
 CLASSES_CSV = DATA_DIR / "review_classes.csv"
@@ -81,16 +81,22 @@ def show_ai_comparison(dataset, pixels, image_key):
         else:
             try:
                 with st.spinner("AI 모델이 선택 영상을 분석하는 중입니다."):
-                    scores = dict(predict_xray(get_classifier(), model_input))
-                    result = (image_key, scores["Lung Opacity"])
+                    scores = predict_xray(get_classifier(), model_input)
+                    result = (image_key, scores)
                     st.session_state[AI_RESULT_KEY] = result
             except Exception:
                 logger.exception("Review AI inference failed")
                 st.error("AI 분석을 완료하지 못했습니다. 모델과 가중치 상태를 확인하세요.")
 
-    if result is not None:
-        st.metric("AI · Lung Opacity 점수", f"{result[1]:.3f}")
-        st.caption("영상 전체의 모델 점수입니다. 실제 진단에는 사용하지 않습니다.")
+    if result is None:
+        return None
+
+    scores = result[1]
+    st.markdown("**AI 모델 점수 상위 3개**")
+    for column, (label, score) in zip(st.columns(3), scores[:3]):
+        column.metric(label.replace("_", " "), f"{score:.3f}")
+    st.caption("영상 전체의 모델 점수입니다. 실제 진단에는 사용하지 않습니다.")
+    return dict(scores).get("Lung Opacity")
 
 
 st.title("영상 검토")
@@ -160,7 +166,7 @@ except (DicomReadError, OSError, ValueError, PermissionError) as exc:
     st.error(str(exc))
     st.stop()
 
-show_ai_comparison(dataset, pixels, (user["uid"], case_id, image["image_id"]))
+lung_opacity = show_ai_comparison(dataset, pixels, (user["uid"], case_id, image["image_id"]))
 
 height, width = pixels.shape
 if not boxes_fit_image(case, width, height):
@@ -201,6 +207,9 @@ with image_col:
 
 with detail_col:
     st.subheader("병변 박스")
+    if lung_opacity is not None:
+        st.metric("AI · Lung Opacity 점수", f"{lung_opacity:.3f}")
+        st.caption("RSNA 참고 박스와 대조하는 영상 전체 점수입니다.")
     if not case.has_lesion:
         st.info("이 영상에는 데이터셋 병변 박스가 없습니다.")
     else:
