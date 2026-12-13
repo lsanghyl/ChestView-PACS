@@ -1,6 +1,6 @@
 """Per-box review opinions, the reviewer memo, and the summary report.
 
-These functions check input and build text; they never touch Firestore.
+The functions above the Firestore section check input and build text only.
 Opinions are kept as `{box_number: opinion_dict}` with 1-based box
 numbers, matching the numbers drawn on the image by
 `services.annotations.draw_lesion_boxes`.
@@ -9,6 +9,9 @@ numbers, matching the numbers drawn on the image by
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
+from firebase_admin import firestore
+
+from services import database, workflow
 from services.roi import ROI
 from services.workflow import STATUS_LABELS
 
@@ -171,3 +174,136 @@ def build_report(
 
     lines += ["", "## 메모", "", clean_memo(memo) or "(메모 없음)", ""]
     return "\n".join(lines)
+
+
+# --- Firestore ---------------------------------------------------------------
+#
+# Opinions:  cases/{case_id}/opinions/{box_id}   (one per saved box)
+# Memo:      fields `memo`, `memo_updated_by` on cases/{case_id}
+# Reports:   cases/{case_id}/reports/{report_id} (one per completed review)
+
+
+def _numbered(boxes) -> dict[str, int]:
+    """box_id -> 1-based number, from `annotations.load_review_boxes` output."""
+    return {box.box_id: number for number, box in enumerate(boxes, start=1) if box.box_id}
+
+
+def _read_opinions(ref, boxes) -> dict[int, dict]:
+    numbers = _numbered(boxes)
+    opinions = {}
+    for doc in ref.collection("opinions").stream():
+        if doc.id in numbers:
+            opinions[numbers[doc.id]] = {**doc.to_dict(), "box": numbers[doc.id]}
+    return opinions
+
+
+def load_opinions(case_id: str, boxes, id_token: str) -> dict[int, dict]:
+    """Saved opinions keyed by the on-screen box number."""
+    workflow.current_actor(id_token)
+    ref = workflow.case_ref(case_id)
+    workflow.load_case(ref)
+    return _read_opinions(ref, boxes)
+
+
+def _editable(case_id: str, id_token: str):
+    actor = workflow.current_actor(id_token)
+    ref = workflow.case_ref(case_id)
+    case = workflow.load_case(ref)
+    if not workflow.can_work_on(case, actor):
+        raise PermissionError("검토 중인 케이스에서 배정된 검토자나 관리자만 고칠 수 있습니다.")
+    return actor, ref, case
+
+
+def save_opinion(case_id: str, box_id: str, opinion: str, comment: str, id_token: str) -> dict:
+    """Save (or overwrite) the opinion for one saved box."""
+    from services import annotations, history
+
+    actor, ref, _ = _editable(case_id, id_token)
+    boxes = annotations.load_review_boxes(case_id, (), id_token)
+    numbers = _numbered(boxes)
+    if box_id not in numbers:
+        raise ReviewError("존재하지 않는 박스입니다.")
+
+    entry = make_opinion(numbers[box_id], opinion, comment, actor, len(boxes))
+    data = {key: value for key, value in entry.items() if key != "box"}
+    batch = database.get_db().batch()
+    batch.set(ref.collection("opinions").document(box_id), {**data, "updated_at": firestore.SERVER_TIMESTAMP})
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.OPINION, {
+        "box_id": box_id, "box": entry["box"], "opinion": opinion,
+    }))
+    batch.commit()
+    return entry
+
+
+def save_memo(case_id: str, text: str, id_token: str) -> str:
+    """Save the case memo and record it in the history."""
+    from services import history
+
+    actor, ref, case = _editable(case_id, id_token)
+    memo = clean_memo(text)
+    if memo == (case.get("memo") or ""):
+        raise ReviewError("메모가 바뀌지 않았습니다.")
+
+    batch = database.get_db().batch()
+    batch.update(ref, {"memo": memo, "memo_updated_by": actor["uid"], "updated_at": firestore.SERVER_TIMESTAMP})
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.MEMO, {"length": len(memo)}))
+    batch.commit()
+    return memo
+
+
+def complete_review(case_id: str, id_token: str) -> str:
+    """Finish a review: check every box has an opinion, save the report, set completed."""
+    from services import annotations, history
+
+    actor = workflow.current_actor(id_token)
+    ref = workflow.case_ref(case_id)
+    case = workflow.load_case(ref)
+    updates = workflow.change_status(case, actor, workflow.COMPLETED)
+
+    boxes = annotations.load_review_boxes(case_id, (), id_token)
+    opinions = _read_opinions(ref, boxes)
+    check_ready_to_complete(opinions, len(boxes))
+
+    reviewer_email = actor["email"]
+    if case.get("assigned_to") and case["assigned_to"] != actor["uid"]:
+        doc = database.get_db().collection("users").document(case["assigned_to"]).get()
+        reviewer_email = (doc.to_dict() or {}).get("email", "") if doc.exists else ""
+
+    markdown = build_report(
+        {**case, **updates},
+        [box.roi for box in boxes],
+        opinions,
+        case.get("memo", ""),
+        reviewer_email,
+        datetime.now(timezone.utc),
+    )
+    report_ref = ref.collection("reports").document()
+    batch = database.get_db().batch()
+    batch.set(report_ref, {
+        "markdown": markdown,
+        "opinion_counts": opinion_counts(opinions, len(boxes)),
+        "box_count": len(boxes),
+        "created_by": actor["uid"],
+        "created_at": firestore.SERVER_TIMESTAMP,
+    })
+    batch.update(ref, {
+        **updates,
+        "completed_at": firestore.SERVER_TIMESTAMP,
+        "updated_at": firestore.SERVER_TIMESTAMP,
+    })
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.REPORT, {"report_id": report_ref.id}))
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.STATUS, {
+        "from": case["status"], "to": updates["status"],
+    }))
+    batch.commit()
+    return report_ref.id
+
+
+def load_reports(case_id: str, id_token: str) -> list[dict]:
+    """Saved reports of one case, newest first."""
+    workflow.current_actor(id_token)
+    ref = workflow.case_ref(case_id)
+    workflow.load_case(ref)
+    reports = [{"report_id": doc.id, **doc.to_dict()} for doc in ref.collection("reports").stream()]
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    return sorted(reports, key=lambda report: report.get("created_at") or oldest, reverse=True)

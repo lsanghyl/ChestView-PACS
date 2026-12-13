@@ -1,12 +1,15 @@
 """Case history: who did what, and when.
 
-An event is a plain dict so it can be saved to Firestore as-is
-(planned location: `cases/{case_id}/history/{event_id}`).
-These functions only build, describe, sort and filter events.
+An event is a plain dict saved at `cases/{case_id}/history/{event_id}`.
+`make_event`, `describe_event`, `sort_events` and `filter_events` only work
+on dicts; `add_event` and `load_history` read and write Firestore.
 """
 
 from datetime import datetime, timezone
 
+from firebase_admin import firestore
+
+from services import workflow
 from services.workflow import STATUS_LABELS
 
 ASSIGN = "assign"
@@ -109,3 +112,22 @@ def filter_events(
         if (action == "all" or event.get("action") == action)
         and (actor_uid is None or event.get("actor_uid") == actor_uid)
     ]
+
+
+# --- Firestore ---------------------------------------------------------------
+
+
+def add_event(batch, case_ref, event: dict) -> None:
+    """Queue one event in `batch`; Firestore stamps the time when it commits."""
+    batch.set(
+        case_ref.collection("history").document(),
+        {**event, "created_at": firestore.SERVER_TIMESTAMP},
+    )
+
+
+def load_history(case_id: str, id_token: str) -> list[dict]:
+    """All events of one case, newest first. Any logged-in role may read."""
+    workflow.current_actor(id_token)
+    ref = workflow.case_ref(case_id)
+    workflow.load_case(ref)
+    return sort_events([doc.to_dict() for doc in ref.collection("history").stream()])

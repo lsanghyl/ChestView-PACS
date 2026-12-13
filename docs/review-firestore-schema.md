@@ -1,12 +1,12 @@
-# 검토 기능 Firestore 저장 구조 (초안)
+# 검토 기능 Firestore 저장 구조
 
-박스 수정, 박스별 의견, 메모, 요약 보고서, 이력을 Firestore 어디에 저장할지 정리한 초안이다. 규칙 판단은 `services/workflow.py`, `services/review.py`, `services/history.py`가 하고, 이 문서는 그 결과를 저장하는 위치만 다룬다. 기존 `cases/{case_id}`와 `cases/{case_id}/images/{image_id}` 구조는 그대로 두고, 그 아래에 하위 컬렉션을 추가한다. 팀원 A와 확인한 뒤 확정한다.
+박스 수정, 박스별 의견, 메모, 요약 보고서, 이력을 Firestore 어디에 저장할지 정리한 초안이다. 규칙 판단은 `services/workflow.py`, `services/review.py`, `services/history.py`가 하고, 저장과 조회는 같은 파일 아래쪽의 Firestore 함수(`save_*`, `load_*` 등)와 `annotations.py`의 박스 함수가 맡는다. 기존 `cases/{case_id}`와 `cases/{case_id}/images/{image_id}` 구조는 그대로 두고, 그 아래에 하위 컬렉션을 추가한다. 아래 구조로 구현했고, 끝의 질문은 팀원 A와 확인이 필요하다.
 
 ## 전체 구조
 
 ```text
 users/{uid}                              (기존) email, role
-cases/{case_id}                          (기존) status, assigned_to, ... + 추가 필드 3개
+cases/{case_id}                          (기존) status, assigned_to, ... + 추가 필드 4개
 ├── images/{image_id}                    (기존) DICOM 파일 정보
 ├── annotations/{box_id}                 (추가) 병변 박스
 ├── opinions/{box_id}                    (추가) 박스별 검토 의견
@@ -21,6 +21,7 @@ cases/{case_id}                          (기존) status, assigned_to, ... + 추
 | `memo` | string | 케이스 전체에 대한 검토자 메모. 2,000자 이하 (`review.clean_memo`) |
 | `memo_updated_by` | string | 메모를 마지막으로 고친 사용자 uid |
 | `completed_at` | timestamp | 검토 완료 시각. 다시 열면 `null` |
+| `boxes_imported` | bool | 데이터셋 박스를 `annotations`로 복사했는지. 처음 검토를 시작할 때 `true`가 된다 |
 
 기존 필드 `status`, `assigned_to`, `updated_at`은 의미를 바꾸지 않는다. `status` 값은 `pending` / `in_review` / `completed`이고, 바꿀 수 있는지는 `workflow.change_status`가 판단한다. `assigned_to`는 `workflow.assign_reviewer`가 판단한다.
 
@@ -29,12 +30,13 @@ cases/{case_id}                          (기존) status, assigned_to, ... + 추
 | 필드 | 타입 | 설명 |
 |---|---|---|
 | `left`, `top`, `right`, `bottom` | int | 원본 픽셀 좌표. `right`, `bottom`은 포함하지 않는 경계 (`services.roi.ROI`와 같음) |
+| `order` | int | 화면 번호 순서. 새 박스는 가장 큰 값 + 1 |
 | `source` | string | `rsna` (CSV에서 가져옴) 또는 `reviewer` (검토자가 추가) |
 | `created_by`, `updated_by` | string | 사용자 uid. `rsna` 박스는 처음 가져온 사용자 |
 | `created_at`, `updated_at` | timestamp | |
 
-- 케이스를 처음 검토할 때 `review_labels.csv`의 박스를 `source: rsna`로 복사한다. 그 뒤로는 Firestore의 박스가 기준이다. CSV 원본은 바뀌지 않는다.
-- 화면의 박스 번호(1, 2, 3…)는 `created_at` 순서로 매긴다. 번호는 저장하지 않는다. 박스를 지우면 뒤 번호가 당겨지므로, 의견은 번호가 아니라 `box_id`로 저장한다.
+- 처음 검토를 시작할 때(`workflow.save_status`로 검토 대기 → 검토 중) `review_labels.csv`의 박스를 `source: rsna`로 복사하고 `boxes_imported`를 `true`로 바꾼다. 그 뒤로는 Firestore의 박스가 기준이다. 시작 전에는 CSV 박스를 읽기 전용으로 보여준다. CSV 원본은 바뀌지 않는다.
+- 화면의 박스 번호(1, 2, 3…)는 `order` 순서로 매긴다. 번호 자체는 저장하지 않는다. 박스를 지우면 뒤 번호가 당겨지므로, 의견은 번호가 아니라 `box_id`로 저장한다.
 - 박스 추가, 수정, 삭제는 `workflow.can_work_on`이 참일 때만 허용한다.
 
 ## `opinions/{box_id}` — 박스별 의견
@@ -81,15 +83,17 @@ cases/{case_id}                          (기존) status, assigned_to, ... + 추
 
 변경과 이력이 어긋나지 않도록, 한 번의 작업은 Firestore `batch`로 함께 쓴다.
 
-| 작업 | 같은 batch에 쓰는 것 |
-|---|---|
-| 검토자 배정 | `cases` 업데이트 (`assigned_to`, `updated_at`) + `history` (`assign`) |
-| 상태 변경 | `cases` 업데이트 (`status`, `updated_at`, 완료 시 `completed_at`) + `history` (`status`) |
-| 박스 추가·수정 | `annotations` 쓰기 + `history` (`box_add` / `box_edit`) |
-| 박스 삭제 | `annotations`, 같은 ID의 `opinions` 삭제 + `history` (`box_delete`) |
-| 의견 저장 | `opinions` 쓰기 + `history` (`opinion`) |
-| 메모 저장 | `cases` 업데이트 (`memo`, `memo_updated_by`, `updated_at`) + `history` (`memo`) |
-| 검토 완료 | `reports` 추가 + `cases` 상태 변경 + `history` (`report`, `status`) |
+| 작업 | 함수 | 같은 batch에 쓰는 것 |
+|---|---|---|
+| 검토자 배정 | `workflow.save_assignment` | `cases` 업데이트 (`assigned_to`, `updated_at`) + `history` (`assign`) |
+| 검토 시작·중단·다시 열기 | `workflow.save_status` | `cases` 업데이트 (`status`, `updated_at`, 다시 열면 `completed_at: null`) + `history` (`status`). 처음 시작할 때는 데이터셋 박스 복사와 `boxes_imported: true`도 함께 |
+| 박스 추가·수정 | `annotations.add_box` / `update_box` | `annotations` 쓰기 + `history` (`box_add` / `box_edit`) |
+| 박스 삭제 | `annotations.delete_box` | `annotations`, 같은 ID의 `opinions` 삭제 + `history` (`box_delete`) |
+| 의견 저장 | `review.save_opinion` | `opinions` 쓰기 + `history` (`opinion`) |
+| 메모 저장 | `review.save_memo` | `cases` 업데이트 (`memo`, `memo_updated_by`, `updated_at`) + `history` (`memo`) |
+| 검토 완료 | `review.complete_review` | `reports` 추가 + `cases` 업데이트 (`status: completed`, `completed_at`) + `history` (`report`, `status`) |
+
+조회 함수는 `workflow.get_review_case`, `workflow.list_reviewers`(관리자만), `annotations.load_review_boxes`, `review.load_opinions`, `review.load_reports`, `history.load_history`다. 모든 함수는 `id_token`으로 로그인 사용자를 확인하고, 역할은 `users/{uid}`에서 다시 읽는다.
 
 ## 권한
 
@@ -105,6 +109,6 @@ cases/{case_id}                          (기존) status, assigned_to, ... + 추
 
 ## A와 확인할 것
 
-1. `cases/{case_id}`에 `memo`, `memo_updated_by`, `completed_at` 필드를 추가해도 되는지
-2. 검토자 목록을 고르려면 `users`에서 `role == "user"`인 사용자를 가져오는 함수가 필요하다. `services/users.py`에 추가할지, C 쪽에서 만들지
+1. `cases/{case_id}`에 `memo`, `memo_updated_by`, `completed_at`, `boxes_imported` 필드를 추가해도 되는지
+2. 검토자 목록은 우선 `workflow.list_reviewers`(C)로 만들었다. `services/users.py`로 옮기는 게 나은지
 3. 케이스를 처음 검토할 때 CSV 박스를 `annotations`로 복사하는 방식이 괜찮은지
