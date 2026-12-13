@@ -256,3 +256,12 @@ def test_load_history_newest_first(db):
     events = history.load_history("c1", OTHER)
     assert [event["action"] for event in events] == [history.STATUS, history.ASSIGN]
     assert history.describe_event(events[0]) == "상태 변경: 검토 대기 → 검토 중"
+
+
+def test_get_review_case_adds_reviewer_email(db):
+    assert workflow.get_review_case("c1", OTHER)[0]["assigned_email"] == ""
+    workflow.save_assignment("c1", "rev-1", ADMIN)
+    review_case, actor = workflow.get_review_case("c1", OTHER)
+    assert review_case["assigned_email"] == "rev@example.com"
+    assert "assigned_email" not in case(db)
+    assert actor["uid"] == "rev-2"

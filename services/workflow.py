@@ -183,9 +183,17 @@ def load_case(ref) -> dict:
 
 
 def get_review_case(case_id: str, id_token: str) -> tuple[dict, dict]:
-    """Return `(case, actor)` for the review page; any logged-in role may read."""
+    """Return `(case, actor)` for the review page; any logged-in role may read.
+
+    The case dict also gets `assigned_email` (not stored) for display.
+    """
     actor = current_actor(id_token)
-    return load_case(case_ref(case_id)), actor
+    case = load_case(case_ref(case_id))
+    email = ""
+    if case.get("assigned_to"):
+        doc = database.get_db().collection("users").document(case["assigned_to"]).get()
+        email = (doc.to_dict() or {}).get("email", "") if doc.exists else ""
+    return {**case, "assigned_email": email}, actor
 
 
 def list_reviewers(id_token: str) -> list[dict]:

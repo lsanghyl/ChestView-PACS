@@ -17,9 +17,13 @@ from services.annotations import (
     draw_lesion_boxes,
     load_lesion_cases,
 )
+from PIL import Image
+
+from services import annotations, history, review, workflow
 from services.dicom_utils import DicomReadError, read_dicom
-from services.roi import roi_statistics
-from services.viewer_display import render_grayscale
+from services.roi import project_roi, roi_statistics, select_roi
+from services.roi_widget import roi_selector
+from services.viewer_display import get_viewport, render_grayscale
 from services.xray_classifier import MODEL_WEIGHTS, load_classifier, predict_xray, prepare_xray
 
 user = require_login()
@@ -58,9 +62,224 @@ def available_patient_ids(cases):
     return registered
 
 
-def clear_selection():
+STATUS_ACTIONS = {
+    (workflow.PENDING, workflow.IN_REVIEW): "검토 시작",
+    (workflow.IN_REVIEW, workflow.PENDING): "검토 중단",
+    (workflow.IN_REVIEW, workflow.COMPLETED): "검토 완료",
+    (workflow.COMPLETED, workflow.IN_REVIEW): "다시 열기",
+}
+PENDING_ROI_KEY = "review_pending_roi"
+
+
+def clear_box_edit():
     st.session_state.pop("review_box", None)
+    st.session_state.pop(PENDING_ROI_KEY, None)
+
+
+def clear_selection():
+    clear_box_edit()
+    st.session_state.pop("review_draw", None)
     st.session_state.pop(AI_RESULT_KEY, None)
+
+
+def run_action(action, success_message):
+    """Run one save; on success show the message after a rerun with fresh data."""
+    try:
+        action()
+    except (PermissionError, ValueError) as exc:
+        st.error(str(exc))
+        return
+    except Exception:
+        logger.exception("Review save failed")
+        st.error("저장하지 못했습니다. 잠시 후 다시 시도하세요.")
+        return
+    st.session_state["review_flash"] = success_message
+    clear_box_edit()
+    st.rerun()
+
+
+def show_review_progress(review_case, actor, token, case_id, dataset_boxes, boxes, opinions):
+    st.subheader("검토 진행")
+    status = review_case["status"]
+    assigned = review_case.get("assigned_to")
+    started = bool(review_case.get("boxes_imported"))
+
+    status_col, reviewer_col, opinion_col = st.columns(3)
+    status_col.metric("검토 상태", workflow.STATUS_LABELS[status])
+    reviewer = review_case.get("assigned_email") or (assigned or "미배정")
+    if assigned and assigned == actor["uid"]:
+        reviewer += " (나)"
+    reviewer_col.markdown(f"**담당 검토자**  \n{reviewer}")
+    if started and boxes:
+        done = len(boxes) - len(review.missing_boxes(opinions, len(boxes)))
+        opinion_col.metric("의견 작성", f"{done} / {len(boxes)}")
+
+    if workflow.is_admin(actor) and status != workflow.COMPLETED:
+        reviewers = workflow.list_reviewers(token)
+        labels = {None: "미배정", **{item["uid"]: item["email"] or item["uid"] for item in reviewers}}
+        if assigned not in labels:
+            labels[assigned] = review_case.get("assigned_email") or assigned
+        options = list(labels)
+        with st.form(f"review_assign_{case_id}"):
+            chosen = st.selectbox(
+                "검토자 배정", options, index=options.index(assigned), format_func=labels.get,
+            )
+            if not reviewers:
+                st.caption("아직 검토자(일반 사용자) 계정이 없습니다.")
+            if st.form_submit_button("배정 저장"):
+                run_action(
+                    lambda: workflow.save_assignment(case_id, chosen, token),
+                    "검토자 배정을 저장했습니다.",
+                )
+
+    next_statuses = workflow.allowed_next_statuses(review_case, actor)
+    if next_statuses:
+        for column, target in zip(st.columns(len(next_statuses)), next_statuses):
+            label = STATUS_ACTIONS[(status, target)]
+            if not column.button(label, key=f"review_status_{target}", width="stretch"):
+                continue
+            if target == workflow.COMPLETED:
+                run_action(lambda: review.complete_review(case_id, token), "검토를 완료하고 요약 보고서를 저장했습니다.")
+            else:
+                run_action(
+                    lambda: workflow.save_status(case_id, target, token, dataset_boxes),
+                    f"'{label}'을(를) 저장했습니다.",
+                )
+        if workflow.COMPLETED in next_statuses:
+            missing = review.missing_boxes(opinions, len(boxes))
+            if missing:
+                st.caption(f"검토 완료 전에 모든 박스에 의견을 써 주세요. 남은 박스: {', '.join(map(str, missing))}번")
+    elif status == workflow.PENDING and not assigned:
+        st.info("관리자가 검토자를 배정하면 검토를 시작할 수 있습니다.")
+    elif status != workflow.COMPLETED:
+        st.caption("배정된 검토자만 검토를 진행할 수 있습니다. 지금은 읽기 전용입니다.")
+
+
+def show_opinion(review_box, number, entry, editable, started, token, case_id):
+    if editable and review_box.box_id:
+        kinds = list(review.OPINIONS)
+        with st.form(f"review_opinion_{review_box.box_id}"):
+            kind = st.radio(
+                f"박스 {number} 의견", kinds,
+                index=kinds.index(entry["opinion"]) if entry else None,
+                format_func=review.OPINION_LABELS.get, horizontal=True,
+            )
+            comment = st.text_area(
+                "코멘트", value=entry.get("comment", "") if entry else "",
+                max_chars=review.MAX_COMMENT_LENGTH,
+                placeholder="'동의 안 함'을 고르면 이유를 적어 주세요.",
+            )
+            if st.form_submit_button("의견 저장"):
+                if kind is None:
+                    st.error("의견을 골라 주세요.")
+                else:
+                    run_action(
+                        lambda: review.save_opinion(case_id, review_box.box_id, kind, comment, token),
+                        f"박스 {number} 의견을 저장했습니다.",
+                    )
+    elif entry:
+        text = f"**의견** · {review.OPINION_LABELS[entry['opinion']]}"
+        if entry.get("comment"):
+            text += f"  \n{entry['comment']}"
+        st.markdown(text)
+    elif started:
+        st.caption("아직 이 박스에 의견이 없습니다.")
+    else:
+        st.caption("검토를 시작하면 박스별 의견을 쓸 수 있습니다.")
+
+
+def show_box_editor(boxes, choice, image_size, token, case_id):
+    pending = st.session_state.get(PENDING_ROI_KEY)
+    st.markdown("**박스 편집**")
+    if pending is None:
+        st.caption("'박스 그리기'를 켜고 영상 위를 드래그하면 영역을 고를 수 있습니다.")
+    else:
+        st.write(f"고른 영역 · 좌상단 ({pending.left}, {pending.top}) · {pending.width} × {pending.height} px")
+        add_col, update_col = st.columns(2)
+        if add_col.button("새 박스로 추가", key="review_add_box", width="stretch"):
+            run_action(
+                lambda: annotations.add_box(case_id, pending, image_size, token),
+                "새 박스를 추가했습니다.",
+            )
+        if choice is not None and update_col.button(
+            f"박스 {choice + 1}을(를) 이 영역으로", key="review_update_box", width="stretch",
+        ):
+            run_action(
+                lambda: annotations.update_box(case_id, boxes[choice].box_id, pending, image_size, token),
+                f"박스 {choice + 1}을(를) 수정했습니다.",
+            )
+        if st.button("고른 영역 지우기", key="review_clear_roi"):
+            st.session_state.pop(PENDING_ROI_KEY, None)
+            st.rerun()
+
+    if choice is not None:
+        confirm = st.checkbox(f"박스 {choice + 1} 삭제 (의견도 함께 지워집니다)", key="review_delete_confirm")
+        if st.button(f"박스 {choice + 1} 삭제", key="review_delete_box", disabled=not confirm):
+            st.session_state.pop("review_delete_confirm", None)
+            run_action(
+                lambda: annotations.delete_box(case_id, boxes[choice].box_id, token),
+                f"박스 {choice + 1}을(를) 삭제했습니다.",
+            )
+
+
+def show_memo(review_case, editable, token, case_id):
+    st.subheader("메모")
+    memo = review_case.get("memo") or ""
+    if editable:
+        with st.form(f"review_memo_{case_id}"):
+            text = st.text_area(
+                "케이스 메모", value=memo, max_chars=review.MAX_MEMO_LENGTH,
+                placeholder="영상 전체에 대한 소견이나 추적 검사 의견을 적어 주세요.",
+            )
+            if st.form_submit_button("메모 저장"):
+                run_action(lambda: review.save_memo(case_id, text, token), "메모를 저장했습니다.")
+    else:
+        st.write(memo or "(메모 없음)")
+
+
+def show_report(review_case, boxes, opinions, token, case_id, patient_id):
+    with st.expander("요약 보고서", expanded=review_case["status"] == workflow.COMPLETED):
+        reports = review.load_reports(case_id, token)
+        if reports:
+            latest = reports[0]
+            st.markdown(latest["markdown"])
+            st.download_button(
+                "보고서 내려받기 (.md)", latest["markdown"],
+                file_name=f"review_{patient_id}.md", mime="text/markdown",
+                key="review_report_download",
+            )
+            if len(reports) > 1:
+                st.caption(f"이전 보고서 {len(reports) - 1}개가 더 저장되어 있습니다.")
+        elif review_case["status"] == workflow.IN_REVIEW:
+            st.caption("미리보기입니다. '검토 완료'를 누르면 이 내용으로 저장됩니다.")
+            st.markdown(review.build_report(
+                review_case, [box.roi for box in boxes], opinions,
+                review_case.get("memo", ""), review_case.get("assigned_email", ""),
+            ))
+        else:
+            st.caption("검토를 완료하면 요약 보고서가 저장됩니다.")
+
+
+def show_history(token, case_id):
+    with st.expander("작업 이력"):
+        events = history.load_history(case_id, token)
+        if not events:
+            st.caption("아직 기록이 없습니다.")
+            return
+        kinds = ["all", *history.ACTION_LABELS]
+        kind = st.selectbox(
+            "기록 종류", kinds, format_func=lambda key: "전체" if key == "all" else history.ACTION_LABELS[key],
+            key="review_history_kind",
+        )
+        shown = history.filter_events(events, action=kind)
+        st.dataframe(
+            {
+                "시각": [review.format_time(event.get("created_at")) for event in shown],
+                "사용자": [event.get("actor_email") or event.get("actor_uid") for event in shown],
+                "내용": [history.describe_event(event) for event in shown],
+            },
+            hide_index=True,
+        )
 
 
 def show_ai_comparison(dataset, pixels, image_key):
@@ -101,6 +320,8 @@ def show_ai_comparison(dataset, pixels, image_key):
 
 st.title("영상 검토")
 st.caption("선택한 영상의 AI 점수를 확인한 뒤 RSNA 참고 주석과 대조합니다.")
+if message := st.session_state.pop("review_flash", None):
+    st.success(message)
 
 if not (LABELS_CSV.exists() and CLASSES_CSV.exists()):
     st.info("data/rsna/에 검토용 CSV 파일을 넣어 주세요.")
@@ -173,10 +394,29 @@ if not boxes_fit_image(case, width, height):
     st.error("CSV 박스가 영상 크기를 벗어납니다. 영상과 CSV가 같은 데이터셋인지 확인하세요.")
     st.stop()
 
+token = user["id_token"]
+try:
+    review_case, actor = workflow.get_review_case(case_id, token)
+    boxes = annotations.load_review_boxes(case_id, case.boxes, token)
+    opinions = review.load_opinions(case_id, boxes, token)
+except (PermissionError, ValueError) as exc:
+    st.error(str(exc))
+    st.stop()
+except Exception:
+    logger.exception("Review data load failed")
+    st.error("검토 정보를 불러오지 못했습니다.")
+    st.stop()
+
+rois = [box.roi for box in boxes]
+started = bool(review_case.get("boxes_imported"))
+editable = workflow.can_work_on(review_case, actor)
+
 info = st.columns(3)
 info[0].metric("영상 분류", SHORT_CLASS_NAMES[case.image_class], help=case.image_class)
-info[1].metric("병변 박스", f"{len(case.boxes)}개")
+info[1].metric("병변 박스", f"{len(rois)}개", help="검토를 시작하면 검토자가 고친 박스 기준입니다.")
 info[2].metric("촬영 방향", str(dataset.get("ViewPosition", "-")) or "-")
+
+show_review_progress(review_case, actor, token, case_id, case.boxes, boxes, opinions)
 
 minimum, maximum = float(intensities.min()), float(intensities.max())
 display = render_grayscale(
@@ -200,9 +440,27 @@ if show_edges:
     overlay[canny_edges(intensities, low, high, sigma) > 0] = EDGE_COLOR
 
 selected = st.session_state.get("review_box")
+if selected is not None and selected >= len(rois):
+    selected = None
+    clear_box_edit()
+boxed = draw_lesion_boxes(overlay, rois, selected)
+
 image_col, detail_col = st.columns([3, 2])
 with image_col:
-    st.image(draw_lesion_boxes(overlay, case.boxes, selected), width="stretch")
+    drawing = editable and st.toggle(
+        "박스 그리기", key="review_draw", help="켜고 영상 위를 드래그하면 새 박스나 수정할 영역을 고릅니다.",
+    )
+    if drawing:
+        viewport = get_viewport(width, height, 1, 0, 0)
+        pending = st.session_state.get(PENDING_ROI_KEY)
+        drag = roi_selector(Image.fromarray(boxed), project_roi(viewport, pending) if pending else None)
+        if drag is not None:
+            chosen = select_roi(viewport, drag)
+            if chosen is not None and chosen != pending:
+                st.session_state[PENDING_ROI_KEY] = chosen
+                st.rerun()
+    else:
+        st.image(boxed, width="stretch")
     st.caption(f"원본 크기 (가로 × 세로) · {width} × {height} px")
 
 with detail_col:
@@ -210,26 +468,31 @@ with detail_col:
     if lung_opacity is not None:
         st.metric("AI · Lung Opacity 점수", f"{lung_opacity:.3f}")
         st.caption("RSNA 참고 박스와 대조하는 영상 전체 점수입니다.")
-    if not case.has_lesion:
-        st.info("이 영상에는 데이터셋 병변 박스가 없습니다.")
+    if not rois:
+        st.info("병변 박스가 없습니다." if started else "이 영상에는 데이터셋 병변 박스가 없습니다.")
     else:
         st.dataframe(
             {
-                "번호": [index + 1 for index in range(len(case.boxes))],
-                "좌상단 (x, y)": [f"({box.left}, {box.top})" for box in case.boxes],
-                "크기 (가로 × 세로)": [f"{box.width} × {box.height}" for box in case.boxes],
+                "번호": [index + 1 for index in range(len(rois))],
+                "좌상단 (x, y)": [f"({box.left}, {box.top})" for box in rois],
+                "크기 (가로 × 세로)": [f"{box.width} × {box.height}" for box in rois],
+                "출처": ["데이터셋" if box.source == "rsna" else "검토자" for box in boxes],
+                "의견": [
+                    review.OPINION_LABELS[opinions[number]["opinion"]] if number in opinions else "-"
+                    for number in range(1, len(rois) + 1)
+                ],
             },
             hide_index=True,
         )
         choice = st.radio(
             "자세히 볼 박스",
-            [None, *range(len(case.boxes))],
+            [None, *range(len(rois))],
             format_func=lambda index: "선택 안 함" if index is None else f"박스 {index + 1}",
             horizontal=True,
             key="review_box",
         )
         if choice is not None:
-            box = case.boxes[choice]
+            box = rois[choice]
             stats = roi_statistics(pixels, box)
             mean_col, variance_col = st.columns(2)
             mean_col.metric("평균", f"{stats.mean:,.2f}")
@@ -239,3 +502,13 @@ with detail_col:
             if show_edges:
                 edge_ratio = float(np.mean(np.all(crop == EDGE_COLOR, axis=-1)))
                 st.caption(f"박스 안 경계 픽셀 비율 · {edge_ratio * 100:.2f}%")
+            show_opinion(boxes[choice], choice + 1, opinions.get(choice + 1), editable, started, token, case_id)
+
+    if editable:
+        st.divider()
+        show_box_editor(boxes, st.session_state.get("review_box"), (width, height), token, case_id)
+
+st.divider()
+show_memo(review_case, editable, token, case_id)
+show_report(review_case, boxes, opinions, token, case_id, patient_id)
+show_history(token, case_id)

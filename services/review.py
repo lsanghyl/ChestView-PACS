@@ -116,7 +116,7 @@ def _cell(text: str) -> str:
     return " ".join(str(text).split()).replace("|", "\\|") or "-"
 
 
-def _format_time(value: datetime | None) -> str:
+def format_time(value: datetime | None) -> str:
     if not isinstance(value, datetime):
         return "-"
     if value.tzinfo is not None:
@@ -143,7 +143,7 @@ def build_report(
         f"- 케이스: {case.get('title') or '-'}",
         f"- 상태: {STATUS_LABELS.get(status, status or '-')}",
         f"- 검토자: {reviewer_email or '-'}",
-        f"- 작성 시각: {_format_time(created_at)}",
+        f"- 작성 시각: {format_time(created_at)}",
         "",
         f"## 병변 박스 ({len(boxes)}개)",
         "",
