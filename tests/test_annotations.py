@@ -1,6 +1,7 @@
 from io import StringIO
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -15,6 +16,7 @@ from services.annotations import (
     load_lesion_cases,
     read_image_classes,
     read_lesion_boxes,
+    report_images,
 )
 from services.roi import ROI
 
@@ -175,3 +177,35 @@ def test_draw_lesion_boxes_accepts_rgb_and_no_boxes():
 def test_draw_lesion_boxes_rejects_invalid_images(image):
     with pytest.raises(ValueError):
         draw_lesion_boxes(image, [])
+
+
+def colored_pixels(drawn, row, color):
+    return int(np.all(drawn[row] == color, axis=-1).sum())
+
+
+def test_draw_lesion_boxes_uses_given_colors_and_thickens_selected():
+    image = np.zeros((200, 300), dtype=np.uint8)
+    boxes = [ROI(10, 100, 60, 190), ROI(200, 100, 290, 190)]
+    green, blue = (0, 200, 83), (40, 90, 255)
+    plain = draw_lesion_boxes(image, boxes, colors=[green, blue])
+    picked = draw_lesion_boxes(image, boxes, selected=0, colors=[green, blue])
+
+    assert tuple(plain[150, 10]) == green
+    assert tuple(plain[150, 200]) == blue
+    assert colored_pixels(picked, 150, green) > colored_pixels(plain, 150, green)
+    assert colored_pixels(picked, 150, blue) == colored_pixels(plain, 150, blue)
+
+
+def test_draw_lesion_boxes_needs_one_color_per_box():
+    with pytest.raises(ValueError):
+        draw_lesion_boxes(np.zeros((50, 50), dtype=np.uint8), [ROI(1, 1, 10, 10)], colors=[])
+
+
+def test_report_images_returns_overview_and_one_crop_per_box():
+    image = np.zeros((1200, 1000), dtype=np.uint8)
+    overview, crops = report_images(image, [ROI(10, 20, 110, 70), ROI(500, 500, 900, 1100)], [(0, 200, 83), (255, 64, 64)])
+
+    decoded = cv2.imdecode(np.frombuffer(overview, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded.shape[:2] == (900, 750)  # longer side scaled to 900
+    sizes = [cv2.imdecode(np.frombuffer(crop, np.uint8), cv2.IMREAD_COLOR).shape[:2] for crop in crops]
+    assert sizes == [(120, 240), (240, 160)]  # longer side scaled to 240, ratio kept

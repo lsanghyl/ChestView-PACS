@@ -51,15 +51,21 @@ def get_cases(labels_mtime: float, classes_mtime: float):
     return load_lesion_cases(LABELS_CSV, CLASSES_CSV)
 
 
-def available_patient_ids(cases):
+def available_cases(cases):
+    """Registered Firestore case dicts keyed by patient ID, for images that have CSV labels."""
     registered = {}
 
     for item in get_registered_cases(user["id_token"]):
         patient_id = item.get("patient_id")
         if patient_id in cases:
-            registered[patient_id] = item["case_id"]
+            registered[patient_id] = item
 
     return registered
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_review_stats(uid: str, _token: str):
+    return review.load_review_stats(_token)
 
 
 STATUS_ACTIONS = {
@@ -82,6 +88,18 @@ def clear_selection():
     st.session_state.pop(AI_RESULT_KEY, None)
 
 
+def go_to_image(patient_id):
+    """Button callback: open another image from the current list."""
+    clear_selection()
+    st.session_state["review_patient"] = patient_id
+
+
+def change_list():
+    """A new filter starts from its own first image instead of keeping the open one."""
+    clear_selection()
+    st.session_state.pop("review_patient", None)
+
+
 def run_action(action, success_message):
     """Run one save; on success show the message after a rerun with fresh data."""
     try:
@@ -95,10 +113,11 @@ def run_action(action, success_message):
         return
     st.session_state["review_flash"] = success_message
     clear_box_edit()
+    get_review_stats.clear()
     st.rerun()
 
 
-def show_review_progress(review_case, actor, token, case_id, dataset_boxes, boxes, opinions):
+def show_review_progress(review_case, actor, token, case_id, dataset_boxes, boxes, opinions, next_patient):
     st.subheader("검토 진행")
     status = review_case["status"]
     assigned = review_case.get("assigned_to")
@@ -154,6 +173,13 @@ def show_review_progress(review_case, actor, token, case_id, dataset_boxes, boxe
     elif status != workflow.COMPLETED:
         st.caption("배정된 검토자만 검토를 진행할 수 있습니다. 지금은 읽기 전용입니다.")
 
+    if status == workflow.COMPLETED and next_patient:
+        st.button(
+            "다음 영상으로 ▶", key="review_next_after_done",
+            on_click=go_to_image, args=(next_patient,),
+            help="지금 목록에서 다음 영상을 엽니다.",
+        )
+
 
 def show_opinion(review_box, number, entry, editable, started, token, case_id):
     if editable and review_box.box_id:
@@ -167,7 +193,7 @@ def show_opinion(review_box, number, entry, editable, started, token, case_id):
             comment = st.text_area(
                 "코멘트", value=entry.get("comment", "") if entry else "",
                 max_chars=review.MAX_COMMENT_LENGTH,
-                placeholder="'동의 안 함'을 고르면 이유를 적어 주세요.",
+                placeholder="'음영 없음'을 고르면 이유를 적어 주세요.",
             )
             if st.form_submit_button("의견 저장"):
                 if kind is None:
@@ -237,17 +263,46 @@ def show_memo(review_case, editable, token, case_id):
         st.write(memo or "(메모 없음)")
 
 
-def show_report(review_case, boxes, opinions, token, case_id, patient_id):
+def report_pictures(picture, rows):
+    """Overview JPEG and {box number: crop JPEG} for report rows, drawn on the plain image."""
+    overview, crops = annotations.report_images(
+        picture, [review.row_roi(row) for row in rows], [review.row_color(row) for row in rows],
+    )
+    return overview, {row["number"]: crop for row, crop in zip(rows, crops)}
+
+
+def show_report_pictures(overview, crops, rows):
+    st.image(overview, caption=f"전체 영상 · {review.OPINION_LEGEND}", width="stretch")
+    for start in range(0, len(rows), 4):
+        for column, row in zip(st.columns(4), rows[start:start + 4]):
+            label = review.OPINION_LABELS.get(row.get("opinion"), "미작성")
+            column.image(crops[row["number"]], caption=f"박스 {row['number']} · {label}", width="stretch")
+
+
+def show_report(review_case, boxes, opinions, token, case_id, patient_id, picture):
     with st.expander("요약 보고서", expanded=review_case["status"] == workflow.COMPLETED):
         reports = review.load_reports(case_id, token)
         if reports:
             latest = reports[0]
             st.markdown(latest["markdown"])
-            st.download_button(
-                "보고서 내려받기 (.md)", latest["markdown"],
+            rows = latest.get("boxes")
+            html_report = None
+            if rows is not None:
+                overview, crops = report_pictures(picture, rows)
+                show_report_pictures(overview, crops, rows)
+                html_report = review.build_report_html(latest, overview, crops)
+            md_col, html_col = st.columns(2)
+            md_col.download_button(
+                "보고서 내려받기 (.md, 글자만)", latest["markdown"],
                 file_name=f"review_{patient_id}.md", mime="text/markdown",
                 key="review_report_download",
             )
+            if html_report:
+                html_col.download_button(
+                    "보고서 내려받기 (.html, 그림 포함)", html_report,
+                    file_name=f"review_{patient_id}.html", mime="text/html",
+                    key="review_report_html",
+                )
             if len(reports) > 1:
                 st.caption(f"이전 보고서 {len(reports) - 1}개가 더 저장되어 있습니다.")
         elif review_case["status"] == workflow.IN_REVIEW:
@@ -256,6 +311,8 @@ def show_report(review_case, boxes, opinions, token, case_id, patient_id):
                 review_case, [box.roi for box in boxes], opinions,
                 review_case.get("memo", ""), review_case.get("assigned_email", ""),
             ))
+            rows = review.report_rows([box.roi for box in boxes], opinions)
+            show_report_pictures(*report_pictures(picture, rows), rows)
         else:
             st.caption("검토를 완료하면 요약 보고서가 저장됩니다.")
 
@@ -280,6 +337,48 @@ def show_history(token, case_id):
             },
             hide_index=True,
         )
+
+
+def show_review_stats(dataset_box_counts):
+    with st.expander("전체 검토 통계"):
+        try:
+            items = get_review_stats(user["uid"], user["id_token"])
+        except (PermissionError, ValueError) as exc:
+            st.error(str(exc))
+            return
+        except Exception:
+            logger.exception("Review stats load failed")
+            st.error("검토 통계를 불러오지 못했습니다.")
+            return
+        stats = review.summarize_reviews(items, dataset_box_counts)
+        if not stats["started"]:
+            st.caption("아직 검토를 시작한 케이스가 없습니다.")
+            return
+
+        rate = stats["agree_rate"]
+        started_col, completed_col, rate_col, change_col = st.columns(4)
+        started_col.metric("검토 시작한 케이스", f"{stats['started']}개")
+        completed_col.metric("검토 완료", f"{stats['completed']}개")
+        rate_col.metric(
+            "데이터셋 박스 일치율", "-" if rate is None else f"{rate * 100:.0f}%",
+            help="의견을 쓴 RSNA 데이터셋 박스 중 검토자도 '음영 있음'으로 본 비율입니다.",
+        )
+        change_col.metric(
+            "검토자 추가 / 삭제", f"{stats['added']} / {stats['removed']}",
+            help="검토자가 새로 그린 박스 수 / 검토자가 지운 데이터셋 박스 수",
+        )
+        rows = stats["by_source"]
+        st.dataframe(
+            {
+                "박스 출처": ["데이터셋", "검토자"],
+                **{
+                    label: [rows["rsna"][key], rows["reviewer"][key]]
+                    for key, label in [*review.OPINION_LABELS.items(), ("missing", "의견 없음")]
+                },
+            },
+            hide_index=True,
+        )
+        st.caption("검토를 시작한 모든 케이스 기준입니다. 검토 중인 케이스의 의견은 아직 바뀔 수 있습니다.")
 
 
 def show_ai_comparison(dataset, pixels, image_key):
@@ -332,7 +431,7 @@ try:
         LABELS_CSV.stat().st_mtime,
         CLASSES_CSV.stat().st_mtime
     )
-    registered = available_patient_ids(cases)
+    registered = available_cases(cases)
 except Exception:
     st.error("케이스 또는 병변 정보를 조회하지 못했습니다.")
     st.stop()
@@ -346,24 +445,62 @@ if not patient_ids:
     st.info("등록된 RSNA 영상이 없습니다.")
     st.stop()
 
-class_filter = st.multiselect(
+class_col, view_col = st.columns([3, 2])
+class_filter = class_col.multiselect(
     "영상 분류", IMAGE_CLASSES, default=list(IMAGE_CLASSES),
-    format_func=CLASS_NAMES.get, on_change=clear_selection,
+    format_func=CLASS_NAMES.get, on_change=change_list,
+)
+view = view_col.selectbox(
+    "검토 상태", workflow.CASE_VIEWS, format_func=workflow.CASE_VIEW_LABELS.get,
+    key="review_view", on_change=change_list,
 )
 patient_ids = [patient_id for patient_id in patient_ids if cases[patient_id].image_class in class_filter]
 if not patient_ids:
     st.warning("선택한 분류에 해당하는 영상이 없습니다.")
     st.stop()
 
-patient_id = st.selectbox(
-    f"검토할 영상 ({len(patient_ids)}장)", patient_ids,
-    format_func=lambda pid: f"{pid} · 박스 {len(cases[pid].boxes)}개",
-    on_change=clear_selection,
+# The open image stays in the list after its own status changes (e.g. '검토 시작' under '검토 대기').
+current_patient = st.session_state.get("review_patient")
+patient_ids = [
+    patient_id for patient_id in patient_ids
+    if patient_id == current_patient or workflow.matches_view(registered[patient_id], view, user["uid"])
+]
+if not patient_ids:
+    st.info(f"'{workflow.CASE_VIEW_LABELS[view]}'에 해당하는 영상이 없습니다.")
+    st.stop()
+
+
+def image_label(pid):
+    item = registered[pid]
+    label = f"{pid} · 박스 {len(cases[pid].boxes)}개 · {workflow.STATUS_LABELS.get(item.get('status'), '-')}"
+    if item.get("assigned_to") == user["uid"]:
+        label += " · 내 담당"
+    return label
+
+
+if st.session_state.get("review_patient") not in patient_ids:
+    st.session_state["review_patient"] = patient_ids[0]
+position = patient_ids.index(st.session_state["review_patient"])
+previous_patient = patient_ids[position - 1] if position > 0 else None
+next_patient = patient_ids[position + 1] if position + 1 < len(patient_ids) else None
+
+select_col, previous_col, next_col = st.columns([6, 1, 1], vertical_alignment="bottom")
+patient_id = select_col.selectbox(
+    f"검토할 영상 ({position + 1} / {len(patient_ids)}장)", patient_ids,
+    format_func=image_label, key="review_patient", on_change=clear_selection,
+)
+previous_col.button(
+    "◀ 이전", key="review_previous", width="stretch", disabled=previous_patient is None,
+    on_click=go_to_image, args=(previous_patient,),
+)
+next_col.button(
+    "다음 ▶", key="review_next", width="stretch", disabled=next_patient is None,
+    on_click=go_to_image, args=(next_patient,),
 )
 case = cases[patient_id]
 
 try:
-    case_id = registered[patient_id]
+    case_id = registered[patient_id]["case_id"]
     images = get_images(case_id, user["id_token"])
 
     image = next(
@@ -416,7 +553,7 @@ info[0].metric("영상 분류", SHORT_CLASS_NAMES[case.image_class], help=case.i
 info[1].metric("병변 박스", f"{len(rois)}개", help="검토를 시작하면 검토자가 고친 박스 기준입니다.")
 info[2].metric("촬영 방향", str(dataset.get("ViewPosition", "-")) or "-")
 
-show_review_progress(review_case, actor, token, case_id, case.boxes, boxes, opinions)
+show_review_progress(review_case, actor, token, case_id, case.boxes, boxes, opinions, next_patient)
 
 minimum, maximum = float(intensities.min()), float(intensities.max())
 display = render_grayscale(
@@ -443,7 +580,7 @@ selected = st.session_state.get("review_box")
 if selected is not None and selected >= len(rois):
     selected = None
     clear_box_edit()
-boxed = draw_lesion_boxes(overlay, rois, selected)
+boxed = draw_lesion_boxes(overlay, rois, selected, review.box_colors(opinions, len(rois)))
 
 image_col, detail_col = st.columns([3, 2])
 with image_col:
@@ -461,6 +598,7 @@ with image_col:
                 st.rerun()
     else:
         st.image(boxed, width="stretch")
+    st.caption(f"{review.OPINION_LEGEND} · 고른 박스는 굵은 선")
     st.caption(f"원본 크기 (가로 × 세로) · {width} × {height} px")
 
 with detail_col:
@@ -510,5 +648,6 @@ with detail_col:
 
 st.divider()
 show_memo(review_case, editable, token, case_id)
-show_report(review_case, boxes, opinions, token, case_id, patient_id)
+show_report(review_case, boxes, opinions, token, case_id, patient_id, display)
 show_history(token, case_id)
+show_review_stats({pid: len(item.boxes) for pid, item in cases.items()})

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import streamlit as st
 from pydicom.dataset import Dataset
 from streamlit.testing.v1 import AppTest
 
@@ -62,7 +63,7 @@ class ReviewPage:
         monkeypatch.setattr(database, "get_db", lambda: self.db)
         monkeypatch.setattr(auth, "verify_token", lambda token: {"uid": TOKENS[token]})
         monkeypatch.setattr(session, "require_login", self.login_user)
-        monkeypatch.setattr(cases, "get_cases", lambda token: [{"case_id": "c1", "patient_id": PATIENT}])
+        monkeypatch.setattr(cases, "get_cases", lambda token: [self.case()])
         monkeypatch.setattr(
             storage, "get_images", lambda case_id, token: [{"image_id": "i1", "original_filename": f"{PATIENT}.dcm"}],
         )
@@ -70,6 +71,7 @@ class ReviewPage:
         monkeypatch.setattr(dicom_utils, "read_dicom", lambda source: (dataset, pixels))
         monkeypatch.setattr(roi_widget, "roi_selector", lambda image, box: self.drag)
 
+        st.cache_data.clear()
         self.app = AppTest.from_file(str(page), default_timeout=60)
 
     def login_user(self):
@@ -88,6 +90,15 @@ class ReviewPage:
 
     def flash(self):
         return [item.value for item in self.app.success]
+
+    def captions(self):
+        return [item.value for item in self.app.caption]
+
+    def metric(self, label):
+        return next(item.value for item in self.app.metric if item.label == label)
+
+    def image_options(self):
+        return next(item for item in self.app.selectbox if item.label.startswith("검토할 영상")).options
 
     def labels(self):
         return [item.label for item in self.app.button]
@@ -236,7 +247,9 @@ def test_memo_complete_reopen_and_history(page):
     page.click("검토 완료")
     assert page.case()["status"] == "completed"
     assert len(page.db.children("cases", "c1", "reports")) == 1
-    assert [item.label for item in page.app.get("download_button")] == ["보고서 내려받기 (.md)"]
+    assert [item.label for item in page.app.get("download_button")] == [
+        "보고서 내려받기 (.md, 글자만)", "보고서 내려받기 (.html, 그림 포함)",
+    ]
     assert "다시 열기" not in page.labels()
 
     page.as_user("admin-1")
@@ -246,3 +259,82 @@ def test_memo_complete_reopen_and_history(page):
 
     actions = [event["action"] for event in history.load_history("c1", "tok-admin-1")]
     assert actions == ["status", "status", "report", "memo", "opinion", "opinion", "status", "assign"]
+
+
+def test_image_list_shows_status_and_filters_my_cases(page):
+    page.as_user("rev-1")
+    page.widget("selectbox", "검토 상태").set_value("mine")
+    page.run()
+    assert "'내 담당'에 해당하는 영상이 없습니다." in [item.value for item in page.app.info]
+
+    page.as_user("admin-1")
+    page.widget("selectbox", "검토 상태").set_value("all")
+    page.run()
+    page.widget("selectbox", "검토자 배정").set_value("rev-1")
+    page.click("배정 저장")
+
+    page.as_user("rev-1")
+    page.widget("selectbox", "검토 상태").set_value("mine")
+    page.run()
+    assert page.image_options() == [f"{PATIENT} · 박스 2개 · 검토 대기 · 내 담당"]
+
+
+def test_open_image_stays_listed_after_its_status_changes(page):
+    page.run()
+    page.widget("selectbox", "검토자 배정").set_value("rev-1")
+    page.click("배정 저장")
+    page.as_user("rev-1")
+    page.widget("selectbox", "검토 상태").set_value("pending")
+    page.run()
+
+    page.click("검토 시작")
+
+    assert page.case()["status"] == "in_review"
+    assert page.image_options() == [f"{PATIENT} · 박스 2개 · 검토 중 · 내 담당"]
+    assert "검토 완료" in page.labels()
+
+
+def test_legend_and_overall_stats(page):
+    page.run()
+    assert any(caption.startswith("🟩 음영 있음") for caption in page.captions())
+    assert "아직 검토를 시작한 케이스가 없습니다." in page.captions()
+
+    start_as_reviewer(page)
+    page.pick_box(0)
+    page.write_opinion(1, "agree")
+    page.pick_box(1)
+    page.write_opinion(2, "unsure", "경계가 흐림")
+    page.draw([0.5, 0.5, 0.75, 0.75])
+    page.click("새 박스로 추가")
+
+    assert page.metric("검토 시작한 케이스") == "1개"
+    assert page.metric("데이터셋 박스 일치율") == "50%"
+    assert page.metric("검토자 추가 / 삭제") == "1 / 0"
+
+
+def test_previous_and_next_buttons_walk_the_list(page, monkeypatch):
+    others = [{"case_id": f"c-{pid}", "patient_id": pid, "status": "pending"} for pid in (OTHER_PATIENT,)]
+    monkeypatch.setattr(cases, "get_cases", lambda token: [page.case(), *others])
+    monkeypatch.setattr(
+        storage, "get_images",
+        lambda case_id, token: [
+            {"image_id": "i1", "original_filename": f"{page.db.data('cases', case_id)['patient_id']}.dcm"},
+        ],
+    )
+    for item in others:
+        page.db.collection("cases").document(item["case_id"]).set(item)
+    page.run()
+
+    image = next(item for item in page.app.selectbox if item.label.startswith("검토할 영상"))
+    assert image.label == "검토할 영상 (1 / 2장)"
+    assert image.value == PATIENT  # more boxes first
+    assert page.button("◀ 이전").disabled
+
+    page.click("다음 ▶")
+    image = next(item for item in page.app.selectbox if item.label.startswith("검토할 영상"))
+    assert image.value == OTHER_PATIENT
+    assert image.label == "검토할 영상 (2 / 2장)"
+    assert page.button("다음 ▶").disabled
+
+    page.click("◀ 이전")
+    assert next(item for item in page.app.selectbox if item.label.startswith("검토할 영상")).value == PATIENT

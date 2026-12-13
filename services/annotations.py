@@ -127,13 +127,20 @@ def boxes_fit_image(case: LesionCase, width: int, height: int) -> bool:
 
 
 def draw_lesion_boxes(
-    image: np.ndarray, boxes: tuple[ROI, ...] | list[ROI], selected: int | None = None
+    image: np.ndarray,
+    boxes: tuple[ROI, ...] | list[ROI],
+    selected: int | None = None,
+    colors: list[tuple[int, int, int]] | None = None,
 ) -> np.ndarray:
     """Return an RGB copy of a uint8 grayscale or RGB image with numbered boxes.
 
-    Box numbers start at 1 in the given order. `selected` is a zero-based index
-    drawn in a highlight color. The input image is not modified.
+    Box numbers start at 1 in the given order. `selected` is a zero-based index.
+    Without `colors` every box is red and the selected one yellow; with one RGB
+    color per box, each box keeps its color and the selected one gets a
+    thicker line. The input image is not modified.
     """
+    if colors is not None and len(colors) != len(boxes):
+        raise ValueError("박스마다 색이 하나씩 있어야 합니다.")
     if image.dtype != np.uint8 or image.ndim not in (2, 3) or image.size == 0:
         raise ValueError("Expected a non-empty uint8 grayscale or RGB image.")
     if image.ndim == 3 and image.shape[2] != 3:
@@ -145,8 +152,13 @@ def draw_lesion_boxes(
     font_scale = max(0.5, min(height, width) / 800)
 
     for index, box in enumerate(boxes):
-        color = SELECTED_BOX_COLOR if index == selected else BOX_COLOR
-        cv2.rectangle(canvas, (box.left, box.top), (box.right - 1, box.bottom - 1), color, thickness)
+        if colors is None:
+            color = SELECTED_BOX_COLOR if index == selected else BOX_COLOR
+            line = thickness
+        else:
+            color = tuple(colors[index])
+            line = thickness * 2 if index == selected else thickness
+        cv2.rectangle(canvas, (box.left, box.top), (box.right - 1, box.bottom - 1), color, line)
 
         label = str(index + 1)
         (text_w, text_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
@@ -159,6 +171,38 @@ def draw_lesion_boxes(
             font_scale, LABEL_TEXT_COLOR, thickness, cv2.LINE_AA,
         )
     return canvas
+
+
+def _jpeg(rgb: np.ndarray) -> bytes:
+    """JPEG keeps a report with X-ray pictures small (PNG is several times larger)."""
+    ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise ValueError("JPEG로 바꾸지 못했습니다.")
+    return encoded.tobytes()
+
+
+def _fit(image: np.ndarray, size: int) -> np.ndarray:
+    """Scale so the longer side is `size` px (up or down), keeping the aspect ratio."""
+    height, width = image.shape[:2]
+    scale = size / max(height, width)
+    target = (max(1, round(width * scale)), max(1, round(height * scale)))
+    return cv2.resize(image, target, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+
+
+def report_images(
+    image: np.ndarray,
+    boxes: list[ROI],
+    colors: list[tuple[int, int, int]],
+    overview_size: int = 900,
+    crop_size: int = 240,
+) -> tuple[bytes, list[bytes]]:
+    """JPEG pictures for a report: the whole image with colored boxes, and one crop per box."""
+    rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB) if image.ndim == 2 else image
+    overview = draw_lesion_boxes(rgb, boxes, colors=colors)
+    if max(overview.shape[:2]) > overview_size:
+        overview = _fit(overview, overview_size)
+    crops = [_jpeg(_fit(rgb[box.top:box.bottom, box.left:box.right], crop_size)) for box in boxes]
+    return _jpeg(overview), crops
 
 
 # --- Firestore: reviewer-edited boxes -----------------------------------------
@@ -228,9 +272,14 @@ def load_review_boxes(case_id: str, dataset_boxes, id_token: str) -> list[Review
     case = workflow.load_case(ref)
     if not case.get("boxes_imported"):
         return [ReviewBox(None, roi, "rsna") for roi in dataset_boxes]
+    return read_saved_boxes(ref)
+
+
+def read_saved_boxes(case_ref) -> list[ReviewBox]:
+    """Saved boxes of one case in on-screen order (no login check; callers do that)."""
     return [
         ReviewBox(doc.id, _roi(doc.to_dict()), doc.to_dict().get("source", "reviewer"))
-        for doc in _saved_boxes(ref)
+        for doc in _saved_boxes(case_ref)
     ]
 
 
