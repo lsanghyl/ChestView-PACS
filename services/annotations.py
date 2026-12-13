@@ -173,6 +173,38 @@ def draw_lesion_boxes(
     return canvas
 
 
+def _jpeg(rgb: np.ndarray) -> bytes:
+    """JPEG keeps a report with X-ray pictures small (PNG is several times larger)."""
+    ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise ValueError("JPEG로 바꾸지 못했습니다.")
+    return encoded.tobytes()
+
+
+def _fit(image: np.ndarray, size: int) -> np.ndarray:
+    """Scale so the longer side is `size` px (up or down), keeping the aspect ratio."""
+    height, width = image.shape[:2]
+    scale = size / max(height, width)
+    target = (max(1, round(width * scale)), max(1, round(height * scale)))
+    return cv2.resize(image, target, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+
+
+def report_images(
+    image: np.ndarray,
+    boxes: list[ROI],
+    colors: list[tuple[int, int, int]],
+    overview_size: int = 900,
+    crop_size: int = 240,
+) -> tuple[bytes, list[bytes]]:
+    """JPEG pictures for a report: the whole image with colored boxes, and one crop per box."""
+    rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB) if image.ndim == 2 else image
+    overview = draw_lesion_boxes(rgb, boxes, colors=colors)
+    if max(overview.shape[:2]) > overview_size:
+        overview = _fit(overview, overview_size)
+    crops = [_jpeg(_fit(rgb[box.top:box.bottom, box.left:box.right], crop_size)) for box in boxes]
+    return _jpeg(overview), crops
+
+
 # --- Firestore: reviewer-edited boxes -----------------------------------------
 #
 # Boxes live at `cases/{case_id}/annotations/{box_id}` once a review starts.

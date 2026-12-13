@@ -13,6 +13,8 @@ from services.review import (
     ReviewError,
     box_colors,
     build_report,
+    build_report_html,
+    report_rows,
     check_ready_to_complete,
     clean_memo,
     make_opinion,
@@ -187,3 +189,42 @@ def test_summarize_reviews_without_rsna_opinions_has_no_rate():
     assert stats["agree_rate"] is None
     assert stats["removed"] == 0
     assert summarize_reviews([], {})["started"] == 0
+
+
+# --- 그림이 들어간 HTML 보고서 ---
+
+
+def saved_report():
+    opinions = {1: opinion(1, AGREE), 2: opinion(2, DISAGREE, "혈관 <겹침>")}
+    return {
+        "patient_id": "abc-123", "title": "RSNA - Lung Opacity", "reviewer_email": "rev@example.com",
+        "memo": "추적 검사 권고", "boxes": report_rows(BOXES[:2], opinions),
+        "opinion_counts": opinion_counts(opinions, 2),
+        "created_at": datetime(2026, 12, 13, 1, 30, tzinfo=timezone.utc),
+    }
+
+
+def test_report_rows_keep_position_and_opinion():
+    rows = report_rows(BOXES, {2: opinion(2, UNSURE, "흐림")})
+    assert rows[1] == {
+        "number": 2, "left": 600, "top": 220, "right": 780, "bottom": 500, "opinion": UNSURE, "comment": "흐림",
+    }
+    assert rows[0]["opinion"] is None and rows[0]["comment"] == ""
+
+
+def test_html_report_embeds_pictures_and_escapes_text():
+    page = build_report_html(saved_report(), b"overview", {1: b"crop-1", 2: b"crop-2"})
+
+    assert page.startswith("<!DOCTYPE html>")
+    assert page.count("data:image/jpeg;base64,") == 3
+    assert "혈관 &lt;겹침&gt;" in page and "<겹침>" not in page
+    assert "2026-12-13 10:30" in page  # KST
+    assert "음영 있음 1개, 음영 없음 1개, 판단 보류 0개, 미작성 0개" in page
+    assert "추적 검사 권고" in page
+
+
+def test_html_report_without_pictures_or_boxes():
+    page = build_report_html({**saved_report(), "boxes": [], "memo": ""})
+    assert "data:image/jpeg" not in page
+    assert "병변 박스가 없는 영상입니다." in page
+    assert "(메모 없음)" in page

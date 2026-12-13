@@ -220,6 +220,12 @@ def test_complete_review_needs_every_opinion_then_saves_report(db):
     assert "| 2 | (600, 220) | 180×280 | 음영 없음 | 정상 혈관 |" in markdown
     assert "추적 검사 권고" in markdown
     assert actions(db)[-2:] == [history.REPORT, history.STATUS]
+    assert reports[0]["patient_id"] == "p1"
+    assert reports[0]["reviewer_email"] == "rev@example.com"
+    assert reports[0]["memo"] == "추적 검사 권고"
+    assert [(row["number"], row["left"], row["opinion"], row["comment"]) for row in reports[0]["boxes"]] == [
+        (1, 100, "agree", ""), (2, 600, "disagree", "정상 혈관"),
+    ]
 
     with pytest.raises(PermissionError):
         review.save_memo("c1", "완료 후 수정", REVIEWER)

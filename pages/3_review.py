@@ -88,6 +88,12 @@ def clear_selection():
     st.session_state.pop(AI_RESULT_KEY, None)
 
 
+def go_to_image(patient_id):
+    """Button callback: open another image from the current list."""
+    clear_selection()
+    st.session_state["review_patient"] = patient_id
+
+
 def change_list():
     """A new filter starts from its own first image instead of keeping the open one."""
     clear_selection()
@@ -111,7 +117,7 @@ def run_action(action, success_message):
     st.rerun()
 
 
-def show_review_progress(review_case, actor, token, case_id, dataset_boxes, boxes, opinions):
+def show_review_progress(review_case, actor, token, case_id, dataset_boxes, boxes, opinions, next_patient):
     st.subheader("검토 진행")
     status = review_case["status"]
     assigned = review_case.get("assigned_to")
@@ -166,6 +172,13 @@ def show_review_progress(review_case, actor, token, case_id, dataset_boxes, boxe
         st.info("관리자가 검토자를 배정하면 검토를 시작할 수 있습니다.")
     elif status != workflow.COMPLETED:
         st.caption("배정된 검토자만 검토를 진행할 수 있습니다. 지금은 읽기 전용입니다.")
+
+    if status == workflow.COMPLETED and next_patient:
+        st.button(
+            "다음 영상으로 ▶", key="review_next_after_done",
+            on_click=go_to_image, args=(next_patient,),
+            help="지금 목록에서 다음 영상을 엽니다.",
+        )
 
 
 def show_opinion(review_box, number, entry, editable, started, token, case_id):
@@ -250,17 +263,46 @@ def show_memo(review_case, editable, token, case_id):
         st.write(memo or "(메모 없음)")
 
 
-def show_report(review_case, boxes, opinions, token, case_id, patient_id):
+def report_pictures(picture, rows):
+    """Overview JPEG and {box number: crop JPEG} for report rows, drawn on the plain image."""
+    overview, crops = annotations.report_images(
+        picture, [review.row_roi(row) for row in rows], [review.row_color(row) for row in rows],
+    )
+    return overview, {row["number"]: crop for row, crop in zip(rows, crops)}
+
+
+def show_report_pictures(overview, crops, rows):
+    st.image(overview, caption=f"전체 영상 · {review.OPINION_LEGEND}", width="stretch")
+    for start in range(0, len(rows), 4):
+        for column, row in zip(st.columns(4), rows[start:start + 4]):
+            label = review.OPINION_LABELS.get(row.get("opinion"), "미작성")
+            column.image(crops[row["number"]], caption=f"박스 {row['number']} · {label}", width="stretch")
+
+
+def show_report(review_case, boxes, opinions, token, case_id, patient_id, picture):
     with st.expander("요약 보고서", expanded=review_case["status"] == workflow.COMPLETED):
         reports = review.load_reports(case_id, token)
         if reports:
             latest = reports[0]
             st.markdown(latest["markdown"])
-            st.download_button(
-                "보고서 내려받기 (.md)", latest["markdown"],
+            rows = latest.get("boxes")
+            html_report = None
+            if rows is not None:
+                overview, crops = report_pictures(picture, rows)
+                show_report_pictures(overview, crops, rows)
+                html_report = review.build_report_html(latest, overview, crops)
+            md_col, html_col = st.columns(2)
+            md_col.download_button(
+                "보고서 내려받기 (.md, 글자만)", latest["markdown"],
                 file_name=f"review_{patient_id}.md", mime="text/markdown",
                 key="review_report_download",
             )
+            if html_report:
+                html_col.download_button(
+                    "보고서 내려받기 (.html, 그림 포함)", html_report,
+                    file_name=f"review_{patient_id}.html", mime="text/html",
+                    key="review_report_html",
+                )
             if len(reports) > 1:
                 st.caption(f"이전 보고서 {len(reports) - 1}개가 더 저장되어 있습니다.")
         elif review_case["status"] == workflow.IN_REVIEW:
@@ -269,6 +311,8 @@ def show_report(review_case, boxes, opinions, token, case_id, patient_id):
                 review_case, [box.roi for box in boxes], opinions,
                 review_case.get("memo", ""), review_case.get("assigned_email", ""),
             ))
+            rows = review.report_rows([box.roi for box in boxes], opinions)
+            show_report_pictures(*report_pictures(picture, rows), rows)
         else:
             st.caption("검토를 완료하면 요약 보고서가 저장됩니다.")
 
@@ -434,9 +478,24 @@ def image_label(pid):
     return label
 
 
-patient_id = st.selectbox(
-    f"검토할 영상 ({len(patient_ids)}장)", patient_ids,
+if st.session_state.get("review_patient") not in patient_ids:
+    st.session_state["review_patient"] = patient_ids[0]
+position = patient_ids.index(st.session_state["review_patient"])
+previous_patient = patient_ids[position - 1] if position > 0 else None
+next_patient = patient_ids[position + 1] if position + 1 < len(patient_ids) else None
+
+select_col, previous_col, next_col = st.columns([6, 1, 1], vertical_alignment="bottom")
+patient_id = select_col.selectbox(
+    f"검토할 영상 ({position + 1} / {len(patient_ids)}장)", patient_ids,
     format_func=image_label, key="review_patient", on_change=clear_selection,
+)
+previous_col.button(
+    "◀ 이전", key="review_previous", width="stretch", disabled=previous_patient is None,
+    on_click=go_to_image, args=(previous_patient,),
+)
+next_col.button(
+    "다음 ▶", key="review_next", width="stretch", disabled=next_patient is None,
+    on_click=go_to_image, args=(next_patient,),
 )
 case = cases[patient_id]
 
@@ -494,7 +553,7 @@ info[0].metric("영상 분류", SHORT_CLASS_NAMES[case.image_class], help=case.i
 info[1].metric("병변 박스", f"{len(rois)}개", help="검토를 시작하면 검토자가 고친 박스 기준입니다.")
 info[2].metric("촬영 방향", str(dataset.get("ViewPosition", "-")) or "-")
 
-show_review_progress(review_case, actor, token, case_id, case.boxes, boxes, opinions)
+show_review_progress(review_case, actor, token, case_id, case.boxes, boxes, opinions, next_patient)
 
 minimum, maximum = float(intensities.min()), float(intensities.max())
 display = render_grayscale(
@@ -589,6 +648,6 @@ with detail_col:
 
 st.divider()
 show_memo(review_case, editable, token, case_id)
-show_report(review_case, boxes, opinions, token, case_id, patient_id)
+show_report(review_case, boxes, opinions, token, case_id, patient_id, display)
 show_history(token, case_id)
 show_review_stats({pid: len(item.boxes) for pid, item in cases.items()})
