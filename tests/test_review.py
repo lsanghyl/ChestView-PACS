@@ -122,10 +122,10 @@ def test_report_lists_boxes_opinions_and_memo():
     assert "- 상태: 검토 중" in report
     assert "- 작성 시각: 2026-12-11 12:30" in report  # 한국 시간
     assert "## 병변 박스 (3개)" in report
-    assert "| 1 | (100, 200) | 200×250 | 동의 | - |" in report
-    assert "| 2 | (600, 220) | 180×280 | 동의 안 함 | 혈관 \\| 음영 겹침 |" in report
+    assert "| 1 | (100, 200) | 200×250 | 음영 있음 | - |" in report
+    assert "| 2 | (600, 220) | 180×280 | 음영 없음 | 혈관 \\| 음영 겹침 |" in report
     assert "| 3 | (10, 10) | 10×10 | 미작성 | - |" in report
-    assert "동의 1개, 동의 안 함 1개, 애매함 0개, 미작성 1개" in report
+    assert "음영 있음 1개, 음영 없음 1개, 판단 보류 0개, 미작성 1개" in report
     assert report.rstrip().endswith("추적 검사 권고")
 
 

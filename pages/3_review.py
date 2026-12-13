@@ -180,7 +180,7 @@ def show_opinion(review_box, number, entry, editable, started, token, case_id):
             comment = st.text_area(
                 "코멘트", value=entry.get("comment", "") if entry else "",
                 max_chars=review.MAX_COMMENT_LENGTH,
-                placeholder="'동의 안 함'을 고르면 이유를 적어 주세요.",
+                placeholder="'음영 없음'을 고르면 이유를 적어 주세요.",
             )
             if st.form_submit_button("의견 저장"):
                 if kind is None:
@@ -316,8 +316,8 @@ def show_review_stats(dataset_box_counts):
         started_col.metric("검토 시작한 케이스", f"{stats['started']}개")
         completed_col.metric("검토 완료", f"{stats['completed']}개")
         rate_col.metric(
-            "데이터셋 박스 동의율", "-" if rate is None else f"{rate * 100:.0f}%",
-            help="의견을 쓴 RSNA 데이터셋 박스 중 '동의'를 받은 비율입니다.",
+            "데이터셋 박스 일치율", "-" if rate is None else f"{rate * 100:.0f}%",
+            help="의견을 쓴 RSNA 데이터셋 박스 중 검토자도 '음영 있음'으로 본 비율입니다.",
         )
         change_col.metric(
             "검토자 추가 / 삭제", f"{stats['added']} / {stats['removed']}",

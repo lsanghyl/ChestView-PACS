@@ -294,7 +294,7 @@ def test_open_image_stays_listed_after_its_status_changes(page):
 
 def test_legend_and_overall_stats(page):
     page.run()
-    assert any(caption.startswith("🟩 동의") for caption in page.captions())
+    assert any(caption.startswith("🟩 음영 있음") for caption in page.captions())
     assert "아직 검토를 시작한 케이스가 없습니다." in page.captions()
 
     start_as_reviewer(page)
@@ -306,5 +306,5 @@ def test_legend_and_overall_stats(page):
     page.click("새 박스로 추가")
 
     assert page.metric("검토 시작한 케이스") == "1개"
-    assert page.metric("데이터셋 박스 동의율") == "50%"
+    assert page.metric("데이터셋 박스 일치율") == "50%"
     assert page.metric("검토자 추가 / 삭제") == "1 / 0"

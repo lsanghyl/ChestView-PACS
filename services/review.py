@@ -20,9 +20,9 @@ DISAGREE = "disagree"
 UNSURE = "unsure"
 OPINIONS = (AGREE, DISAGREE, UNSURE)
 OPINION_LABELS = {
-    AGREE: "동의",
-    DISAGREE: "동의 안 함",
-    UNSURE: "애매함",
+    AGREE: "음영 있음",
+    DISAGREE: "음영 없음",
+    UNSURE: "판단 보류",
 }
 
 # Box colors on the review image (RGB), so opinions show at a glance.
@@ -32,7 +32,7 @@ OPINION_COLORS = {
     UNSURE: (255, 214, 0),
 }
 NO_OPINION_COLOR = (170, 120, 255)
-OPINION_LEGEND = "🟩 동의 · 🟥 동의 안 함 · 🟨 애매함 · 🟪 의견 없음"
+OPINION_LEGEND = "🟩 음영 있음 · 🟥 음영 없음 · 🟨 판단 보류 · 🟪 의견 없음"
 
 MAX_COMMENT_LENGTH = 500
 MAX_MEMO_LENGTH = 2000
@@ -60,7 +60,7 @@ def make_opinion(
 ) -> dict:
     """Check one box opinion and return it as a dict ready to save.
 
-    "동의 안 함" needs a comment so the next reader knows why.
+    "음영 없음" (disagreeing with the box) needs a comment so the next reader knows why.
     """
     _check_box_number(box, box_count)
     if opinion not in OPINIONS:
@@ -70,7 +70,7 @@ def make_opinion(
     if len(comment) > MAX_COMMENT_LENGTH:
         raise ReviewError(f"코멘트는 {MAX_COMMENT_LENGTH}자 이하로 써 주세요.")
     if opinion == DISAGREE and not comment:
-        raise ReviewError("'동의 안 함'을 고르면 이유를 코멘트로 적어 주세요.")
+        raise ReviewError(f"'{OPINION_LABELS[DISAGREE]}'을 고르면 이유를 코멘트로 적어 주세요.")
 
     uid = reviewer.get("uid")
     if not isinstance(uid, str) or not uid.strip():
@@ -183,8 +183,8 @@ def build_report(
             "",
             "## 의견 요약",
             "",
-            f"동의 {counts[AGREE]}개, 동의 안 함 {counts[DISAGREE]}개, "
-            f"애매함 {counts[UNSURE]}개, 미작성 {counts['missing']}개",
+            ", ".join(f"{OPINION_LABELS[key]} {counts[key]}개" for key in OPINIONS)
+            + f", 미작성 {counts['missing']}개",
         ]
     else:
         lines.append("병변 박스가 없는 영상입니다.")

@@ -217,7 +217,7 @@ def test_complete_review_needs_every_opinion_then_saves_report(db):
     markdown = reports[0]["markdown"]
     assert "- 상태: 검토 완료" in markdown
     assert "- 검토자: rev@example.com" in markdown
-    assert "| 2 | (600, 220) | 180×280 | 동의 안 함 | 정상 혈관 |" in markdown
+    assert "| 2 | (600, 220) | 180×280 | 음영 없음 | 정상 혈관 |" in markdown
     assert "추적 검사 권고" in markdown
     assert actions(db)[-2:] == [history.REPORT, history.STATUS]
 

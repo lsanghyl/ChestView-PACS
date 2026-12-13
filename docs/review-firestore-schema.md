@@ -45,7 +45,7 @@ cases/{case_id}                          (기존) status, assigned_to, ... + 추
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
-| `opinion` | string | `agree` (동의) / `disagree` (동의 안 함) / `unsure` (애매함) |
+| `opinion` | string | `agree` (음영 있음) / `disagree` (음영 없음) / `unsure` (판단 보류) |
 | `comment` | string | 500자 이하. `disagree`이면 필수 |
 | `reviewer_uid`, `reviewer_email` | string | 의견을 쓴 사용자 |
 | `updated_at` | timestamp | |
