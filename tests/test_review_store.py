@@ -265,3 +265,29 @@ def test_get_review_case_adds_reviewer_email(db):
     assert review_case["assigned_email"] == "rev@example.com"
     assert "assigned_email" not in case(db)
     assert actor["uid"] == "rev-2"
+
+
+# --- 전체 검토 통계 ---
+
+
+def test_load_review_stats_reads_started_cases_only(db):
+    db.collection("cases").document("c2").set({"case_id": "c2", "patient_id": "p2", "status": "pending"})
+    start_review(db)
+    first, second = box_ids()
+    review.save_opinion("c1", first, review.AGREE, "", REVIEWER)
+    annotations.add_box("c1", ROI(10, 10, 50, 50), SIZE, REVIEWER)
+    annotations.delete_box("c1", second, REVIEWER)
+
+    items = review.load_review_stats(OTHER)
+
+    assert [item["case_id"] for item in items] == ["c1"]
+    assert items[0]["sources"] == ["rsna", "reviewer"]
+    assert {number: entry["opinion"] for number, entry in items[0]["opinions"].items()} == {1: review.AGREE}
+    stats = review.summarize_reviews(items, {"p1": 2})
+    assert (stats["added"], stats["removed"], stats["agree_rate"]) == (1, 1, 1.0)
+
+
+def test_load_review_stats_needs_login(db, monkeypatch):
+    monkeypatch.setattr(auth, "verify_token", lambda token: {"uid": "ghost"})
+    with pytest.raises(PermissionError):
+        review.load_review_stats("tok-ghost")

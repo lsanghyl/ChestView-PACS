@@ -5,6 +5,7 @@ from services.workflow import (
     IN_REVIEW,
     PENDING,
     WorkflowError,
+    matches_view,
     allowed_next_statuses,
     assign_reviewer,
     can_work_on,
@@ -150,3 +151,25 @@ def test_can_work_on_only_in_review_by_assignee_or_admin():
     assert not can_work_on(case(IN_REVIEW, "rev-1"), OTHER)
     assert not can_work_on(case(PENDING, "rev-1"), REVIEWER)
     assert not can_work_on(case(COMPLETED, "rev-1"), ADMIN)
+
+
+# --- 영상 목록 보기 ---
+
+
+@pytest.mark.parametrize(
+    ("view", "expected"),
+    [("all", True), ("mine", True), (IN_REVIEW, True), (PENDING, False), (COMPLETED, False)],
+)
+def test_matches_view_for_my_case_in_review(view, expected):
+    assert matches_view(case(IN_REVIEW, "rev-1"), view, "rev-1") is expected
+
+
+def test_mine_view_excludes_other_or_unassigned_cases():
+    assert not matches_view(case(IN_REVIEW, "rev-2"), "mine", "rev-1")
+    assert not matches_view(case(), "mine", "rev-1")
+    assert not matches_view(case(), "mine", None)
+
+
+def test_unknown_view_is_rejected():
+    with pytest.raises(WorkflowError):
+        matches_view(case(), "later", "rev-1")

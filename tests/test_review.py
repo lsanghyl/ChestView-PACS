@@ -7,14 +7,18 @@ from services.review import (
     DISAGREE,
     MAX_COMMENT_LENGTH,
     MAX_MEMO_LENGTH,
+    NO_OPINION_COLOR,
+    OPINION_COLORS,
     UNSURE,
     ReviewError,
+    box_colors,
     build_report,
     check_ready_to_complete,
     clean_memo,
     make_opinion,
     missing_boxes,
     opinion_counts,
+    summarize_reviews,
 )
 from services.roi import ROI
 
@@ -132,3 +136,54 @@ def test_report_for_image_without_boxes():
     assert "의견 요약" not in report
     assert "(메모 없음)" in report
     assert "- 작성 시각: -" in report
+
+
+# --- 박스 색 ---
+
+
+def test_box_colors_follow_opinions():
+    opinions = {1: opinion(1, AGREE), 3: opinion(3, UNSURE)}
+    assert box_colors(opinions, 3) == [OPINION_COLORS[AGREE], NO_OPINION_COLOR, OPINION_COLORS[UNSURE]]
+
+
+def test_box_colors_ignore_deleted_box_numbers():
+    assert box_colors({3: opinion(3, AGREE)}, 2) == [NO_OPINION_COLOR, NO_OPINION_COLOR]
+
+
+def test_opinion_colors_are_distinct():
+    colors = [*OPINION_COLORS.values(), NO_OPINION_COLOR]
+    assert len(set(colors)) == len(colors)
+
+
+# --- 전체 검토 통계 ---
+
+
+def stats_item(patient_id, status, sources, opinions):
+    return {
+        "patient_id": patient_id, "status": status, "sources": sources,
+        "opinions": {number: {"opinion": kind} for number, kind in opinions.items()},
+    }
+
+
+def test_summarize_reviews_counts_opinions_by_source():
+    items = [
+        stats_item("p1", "completed", ["rsna", "rsna", "reviewer"], {1: AGREE, 2: DISAGREE, 3: AGREE}),
+        stats_item("p2", "in_review", ["rsna"], {1: AGREE}),
+        stats_item("p3", "in_review", ["reviewer"], {}),
+    ]
+    stats = summarize_reviews(items, {"p1": 3, "p2": 1, "p3": 1})
+
+    assert stats["started"] == 3
+    assert stats["completed"] == 1
+    assert stats["by_source"]["rsna"] == {AGREE: 2, DISAGREE: 1, UNSURE: 0, "missing": 0}
+    assert stats["by_source"]["reviewer"] == {AGREE: 1, DISAGREE: 0, UNSURE: 0, "missing": 1}
+    assert stats["added"] == 2
+    assert stats["removed"] == 2  # p1 lost one CSV box, p3 lost its only one
+    assert stats["agree_rate"] == pytest.approx(2 / 3)
+
+
+def test_summarize_reviews_without_rsna_opinions_has_no_rate():
+    stats = summarize_reviews([stats_item("p1", "in_review", ["rsna"], {})], {})
+    assert stats["agree_rate"] is None
+    assert stats["removed"] == 0
+    assert summarize_reviews([], {})["started"] == 0

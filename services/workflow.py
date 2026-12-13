@@ -24,6 +24,11 @@ STATUS_LABELS = {
     COMPLETED: "검토 완료",
 }
 
+ALL_CASES = "all"
+MY_CASES = "mine"
+CASE_VIEWS = (ALL_CASES, MY_CASES, *STATUSES)
+CASE_VIEW_LABELS = {ALL_CASES: "전체", MY_CASES: "내 담당", **STATUS_LABELS}
+
 ADMIN = "admin"
 REVIEWER = "user"
 ROLES = (ADMIN, REVIEWER)
@@ -126,6 +131,17 @@ def allowed_next_statuses(case: dict, actor: dict) -> tuple[str, ...]:
         if admin or (who == "assignee" and assignee):
             allowed.append(target)
     return tuple(sorted(allowed, key=STATUSES.index))
+
+
+def matches_view(case: dict, view: str, uid: str | None) -> bool:
+    """Whether a case belongs in the image list view: all, mine, or one status."""
+    if view == ALL_CASES:
+        return True
+    if view == MY_CASES:
+        return bool(uid) and case.get("assigned_to") == uid
+    if view in STATUSES:
+        return case.get("status") == view
+    raise WorkflowError("알 수 없는 목록 보기입니다.")
 
 
 def change_status(case: dict, actor: dict, new_status: str) -> dict:

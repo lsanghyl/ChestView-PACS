@@ -25,6 +25,15 @@ OPINION_LABELS = {
     UNSURE: "애매함",
 }
 
+# Box colors on the review image (RGB), so opinions show at a glance.
+OPINION_COLORS = {
+    AGREE: (0, 200, 83),
+    DISAGREE: (255, 64, 64),
+    UNSURE: (255, 214, 0),
+}
+NO_OPINION_COLOR = (170, 120, 255)
+OPINION_LEGEND = "🟩 동의 · 🟥 동의 안 함 · 🟨 애매함 · 🟪 의견 없음"
+
 MAX_COMMENT_LENGTH = 500
 MAX_MEMO_LENGTH = 2000
 KST = timezone(timedelta(hours=9), "KST")
@@ -103,6 +112,14 @@ def opinion_counts(opinions: Mapping[int, dict], box_count: int) -> dict[str, in
     return counts
 
 
+def box_colors(opinions: Mapping[int, dict], box_count: int) -> list[tuple[int, int, int]]:
+    """One RGB color per box number 1..box_count, from its saved opinion."""
+    return [
+        OPINION_COLORS[opinions[box]["opinion"]] if box in opinions else NO_OPINION_COLOR
+        for box in range(1, box_count + 1)
+    ]
+
+
 def check_ready_to_complete(opinions: Mapping[int, dict], box_count: int) -> None:
     """Raise unless every box has an opinion, so a case cannot be completed early."""
     missing = missing_boxes(opinions, box_count)
@@ -174,6 +191,42 @@ def build_report(
 
     lines += ["", "## 메모", "", clean_memo(memo) or "(메모 없음)", ""]
     return "\n".join(lines)
+
+
+SOURCES = ("rsna", "reviewer")
+
+
+def summarize_reviews(items: Sequence[Mapping], dataset_box_counts: Mapping[str, int]) -> dict:
+    """Totals over every case whose review has started.
+
+    Each item has `patient_id`, `status`, `sources` (box source in on-screen
+    order) and `opinions` ({box_number: opinion}). `dataset_box_counts` maps a
+    patient ID to its number of CSV boxes, to count dataset boxes the reviewer
+    deleted.
+    """
+    by_source = {source: {**{key: 0 for key in OPINIONS}, "missing": 0} for source in SOURCES}
+    added = removed = completed = 0
+    for item in items:
+        sources = list(item["sources"])
+        opinions = item["opinions"]
+        for number, source in enumerate(sources, start=1):
+            counts = by_source["rsna" if source == "rsna" else "reviewer"]
+            counts[opinions[number]["opinion"] if number in opinions else "missing"] += 1
+        added += sum(source != "rsna" for source in sources)
+        if item.get("patient_id") in dataset_box_counts:
+            removed += max(0, dataset_box_counts[item["patient_id"]] - sources.count("rsna"))
+        completed += item.get("status") == workflow.COMPLETED
+
+    rsna = by_source["rsna"]
+    judged = sum(rsna[key] for key in OPINIONS)
+    return {
+        "started": len(items),
+        "completed": completed,
+        "by_source": by_source,
+        "added": added,
+        "removed": removed,
+        "agree_rate": rsna[AGREE] / judged if judged else None,
+    }
 
 
 # --- Firestore ---------------------------------------------------------------
@@ -307,3 +360,25 @@ def load_reports(case_id: str, id_token: str) -> list[dict]:
     reports = [{"report_id": doc.id, **doc.to_dict()} for doc in ref.collection("reports").stream()]
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     return sorted(reports, key=lambda report: report.get("created_at") or oldest, reverse=True)
+
+
+def load_review_stats(id_token: str) -> list[dict]:
+    """Boxes and opinions of every started case, for `summarize_reviews`."""
+    from services import annotations
+
+    workflow.current_actor(id_token)
+    items = []
+    for doc in database.get_db().collection("cases").stream():
+        case = doc.to_dict()
+        if not case.get("boxes_imported"):
+            continue
+        ref = workflow.case_ref(doc.id)
+        boxes = annotations.read_saved_boxes(ref)
+        items.append({
+            "case_id": doc.id,
+            "patient_id": case.get("patient_id"),
+            "status": case.get("status"),
+            "sources": [box.source for box in boxes],
+            "opinions": _read_opinions(ref, boxes),
+        })
+    return items

@@ -175,3 +175,25 @@ def test_draw_lesion_boxes_accepts_rgb_and_no_boxes():
 def test_draw_lesion_boxes_rejects_invalid_images(image):
     with pytest.raises(ValueError):
         draw_lesion_boxes(image, [])
+
+
+def colored_pixels(drawn, row, color):
+    return int(np.all(drawn[row] == color, axis=-1).sum())
+
+
+def test_draw_lesion_boxes_uses_given_colors_and_thickens_selected():
+    image = np.zeros((200, 300), dtype=np.uint8)
+    boxes = [ROI(10, 100, 60, 190), ROI(200, 100, 290, 190)]
+    green, blue = (0, 200, 83), (40, 90, 255)
+    plain = draw_lesion_boxes(image, boxes, colors=[green, blue])
+    picked = draw_lesion_boxes(image, boxes, selected=0, colors=[green, blue])
+
+    assert tuple(plain[150, 10]) == green
+    assert tuple(plain[150, 200]) == blue
+    assert colored_pixels(picked, 150, green) > colored_pixels(plain, 150, green)
+    assert colored_pixels(picked, 150, blue) == colored_pixels(plain, 150, blue)
+
+
+def test_draw_lesion_boxes_needs_one_color_per_box():
+    with pytest.raises(ValueError):
+        draw_lesion_boxes(np.zeros((50, 50), dtype=np.uint8), [ROI(1, 1, 10, 10)], colors=[])

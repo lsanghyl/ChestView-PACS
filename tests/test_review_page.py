@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import streamlit as st
 from pydicom.dataset import Dataset
 from streamlit.testing.v1 import AppTest
 
@@ -62,7 +63,7 @@ class ReviewPage:
         monkeypatch.setattr(database, "get_db", lambda: self.db)
         monkeypatch.setattr(auth, "verify_token", lambda token: {"uid": TOKENS[token]})
         monkeypatch.setattr(session, "require_login", self.login_user)
-        monkeypatch.setattr(cases, "get_cases", lambda token: [{"case_id": "c1", "patient_id": PATIENT}])
+        monkeypatch.setattr(cases, "get_cases", lambda token: [self.case()])
         monkeypatch.setattr(
             storage, "get_images", lambda case_id, token: [{"image_id": "i1", "original_filename": f"{PATIENT}.dcm"}],
         )
@@ -70,6 +71,7 @@ class ReviewPage:
         monkeypatch.setattr(dicom_utils, "read_dicom", lambda source: (dataset, pixels))
         monkeypatch.setattr(roi_widget, "roi_selector", lambda image, box: self.drag)
 
+        st.cache_data.clear()
         self.app = AppTest.from_file(str(page), default_timeout=60)
 
     def login_user(self):
@@ -88,6 +90,15 @@ class ReviewPage:
 
     def flash(self):
         return [item.value for item in self.app.success]
+
+    def captions(self):
+        return [item.value for item in self.app.caption]
+
+    def metric(self, label):
+        return next(item.value for item in self.app.metric if item.label == label)
+
+    def image_options(self):
+        return self.widget("selectbox", "검토할 영상 (1장)").options
 
     def labels(self):
         return [item.label for item in self.app.button]
@@ -246,3 +257,54 @@ def test_memo_complete_reopen_and_history(page):
 
     actions = [event["action"] for event in history.load_history("c1", "tok-admin-1")]
     assert actions == ["status", "status", "report", "memo", "opinion", "opinion", "status", "assign"]
+
+
+def test_image_list_shows_status_and_filters_my_cases(page):
+    page.as_user("rev-1")
+    page.widget("selectbox", "검토 상태").set_value("mine")
+    page.run()
+    assert "'내 담당'에 해당하는 영상이 없습니다." in [item.value for item in page.app.info]
+
+    page.as_user("admin-1")
+    page.widget("selectbox", "검토 상태").set_value("all")
+    page.run()
+    page.widget("selectbox", "검토자 배정").set_value("rev-1")
+    page.click("배정 저장")
+
+    page.as_user("rev-1")
+    page.widget("selectbox", "검토 상태").set_value("mine")
+    page.run()
+    assert page.image_options() == [f"{PATIENT} · 박스 2개 · 검토 대기 · 내 담당"]
+
+
+def test_open_image_stays_listed_after_its_status_changes(page):
+    page.run()
+    page.widget("selectbox", "검토자 배정").set_value("rev-1")
+    page.click("배정 저장")
+    page.as_user("rev-1")
+    page.widget("selectbox", "검토 상태").set_value("pending")
+    page.run()
+
+    page.click("검토 시작")
+
+    assert page.case()["status"] == "in_review"
+    assert page.image_options() == [f"{PATIENT} · 박스 2개 · 검토 중 · 내 담당"]
+    assert "검토 완료" in page.labels()
+
+
+def test_legend_and_overall_stats(page):
+    page.run()
+    assert any(caption.startswith("🟩 동의") for caption in page.captions())
+    assert "아직 검토를 시작한 케이스가 없습니다." in page.captions()
+
+    start_as_reviewer(page)
+    page.pick_box(0)
+    page.write_opinion(1, "agree")
+    page.pick_box(1)
+    page.write_opinion(2, "unsure", "경계가 흐림")
+    page.draw([0.5, 0.5, 0.75, 0.75])
+    page.click("새 박스로 추가")
+
+    assert page.metric("검토 시작한 케이스") == "1개"
+    assert page.metric("데이터셋 박스 동의율") == "50%"
+    assert page.metric("검토자 추가 / 삭제") == "1 / 0"
