@@ -1,12 +1,18 @@
-"""Review workflow rules: reviewer assignment and case status changes.
+"""Review workflow: reviewer assignment and case status changes.
 
-These functions only decide whether a change is allowed and return the
-fields to update. They never touch Firestore, so the caller saves the
-result (and a history event) in one place.
+The rule functions (`assign_reviewer`, `change_status`, ...) only decide
+whether a change is allowed and return the fields to update. The `save_*`
+functions at the bottom check the logged-in user, apply those rules to the
+case stored in Firestore, and write the change together with a history
+event in one batch.
 
 `case` is a case dict as stored in Firestore (`status`, `assigned_to`, ...).
-`actor` is the logged-in user dict from `services.session` (`uid`, `role`).
+`actor` is a user dict with `uid`, `role` and `email`.
 """
+
+from firebase_admin import firestore
+
+from services import auth, database
 
 PENDING = "pending"
 IN_REVIEW = "in_review"
@@ -143,3 +149,121 @@ def change_status(case: dict, actor: dict, new_status: str) -> dict:
         raise PermissionError("배정된 검토자 또는 관리자만 상태를 바꿀 수 있습니다.")
 
     return {"status": new_status}
+
+
+# --- Firestore ---------------------------------------------------------------
+
+
+def current_actor(id_token: str) -> dict:
+    """Verify the login token and read the user's role from Firestore."""
+    decoded = auth.verify_token(id_token)
+    uid = decoded["uid"]
+    doc = database.get_db().collection("users").document(uid).get()
+    profile = doc.to_dict() if doc.exists else None
+    if not profile or profile.get("role") not in ROLES:
+        raise PermissionError("접근 권한이 없습니다.")
+    return {
+        "uid": uid,
+        "role": profile["role"],
+        "email": profile.get("email") or decoded.get("email") or "",
+    }
+
+
+def case_ref(case_id: str):
+    if not isinstance(case_id, str) or not case_id.strip():
+        raise ValueError("케이스 ID가 없습니다.")
+    return database.get_db().collection("cases").document(case_id)
+
+
+def load_case(ref) -> dict:
+    doc = ref.get()
+    if not doc.exists:
+        raise ValueError("존재하지 않는 케이스입니다.")
+    return doc.to_dict()
+
+
+def get_review_case(case_id: str, id_token: str) -> tuple[dict, dict]:
+    """Return `(case, actor)` for the review page; any logged-in role may read.
+
+    The case dict also gets `assigned_email` (not stored) for display.
+    """
+    actor = current_actor(id_token)
+    case = load_case(case_ref(case_id))
+    email = ""
+    if case.get("assigned_to"):
+        doc = database.get_db().collection("users").document(case["assigned_to"]).get()
+        email = (doc.to_dict() or {}).get("email", "") if doc.exists else ""
+    return {**case, "assigned_email": email}, actor
+
+
+def list_reviewers(id_token: str) -> list[dict]:
+    """Users with the reviewer role, for the admin's assignment menu."""
+    if not is_admin(current_actor(id_token)):
+        raise PermissionError("검토자 목록은 관리자만 볼 수 있습니다.")
+    reviewers = []
+    for doc in database.get_db().collection("users").stream():
+        profile = doc.to_dict()
+        if profile.get("role") == REVIEWER:
+            reviewers.append({"uid": doc.id, "role": REVIEWER, "email": profile.get("email", "")})
+    return sorted(reviewers, key=lambda user: (user["email"], user["uid"]))
+
+
+def save_assignment(case_id: str, reviewer_uid: str | None, id_token: str) -> dict:
+    """Assign or unassign the reviewer and record it in the history."""
+    from services import history
+
+    actor = current_actor(id_token)
+    ref = case_ref(case_id)
+    case = load_case(ref)
+    db = database.get_db()
+
+    reviewer = None
+    if reviewer_uid is not None:
+        doc = db.collection("users").document(reviewer_uid).get()
+        if not doc.exists:
+            raise ValueError("존재하지 않는 사용자입니다.")
+        reviewer = {"uid": reviewer_uid, **doc.to_dict()}
+
+    updates = assign_reviewer(case, actor, reviewer)
+    batch = db.batch()
+    batch.update(ref, {**updates, "updated_at": firestore.SERVER_TIMESTAMP})
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.ASSIGN, {
+        "from": case.get("assigned_to"),
+        "to": updates["assigned_to"],
+        "to_email": reviewer.get("email", "") if reviewer else "",
+    }))
+    batch.commit()
+    return updates
+
+
+def save_status(case_id: str, new_status: str, id_token: str, dataset_boxes=()) -> dict:
+    """Start, pause or reopen a review.
+
+    Completing a review also needs the opinions and a report, so it goes
+    through `services.review.complete_review` instead. When a review starts
+    for the first time, the dataset boxes are copied into Firestore so the
+    reviewer can edit them from then on.
+    """
+    from services import annotations, history
+
+    if new_status == COMPLETED:
+        raise WorkflowError("검토 완료는 모든 박스에 의견을 쓴 뒤 '검토 완료' 버튼으로 해 주세요.")
+
+    actor = current_actor(id_token)
+    ref = case_ref(case_id)
+    case = load_case(ref)
+    updates = change_status(case, actor, new_status)
+
+    batch = database.get_db().batch()
+    case_updates = {**updates, "updated_at": firestore.SERVER_TIMESTAMP}
+    detail = {"from": case["status"], "to": new_status}
+    if case["status"] == COMPLETED:
+        case_updates["completed_at"] = None
+    if new_status == IN_REVIEW and not case.get("boxes_imported"):
+        detail["imported_boxes"] = annotations.import_dataset_boxes(batch, ref, dataset_boxes, actor)
+        case_updates["boxes_imported"] = True
+
+    batch.update(ref, case_updates)
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.STATUS, detail))
+    batch.commit()
+    return updates

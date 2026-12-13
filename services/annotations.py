@@ -5,7 +5,9 @@ from typing import BinaryIO
 import cv2
 import numpy as np
 import pandas as pd
+from firebase_admin import firestore
 
+from services import database, workflow
 from services.roi import ROI
 
 LUNG_OPACITY = "Lung Opacity"
@@ -157,3 +159,159 @@ def draw_lesion_boxes(
             font_scale, LABEL_TEXT_COLOR, thickness, cv2.LINE_AA,
         )
     return canvas
+
+
+# --- Firestore: reviewer-edited boxes -----------------------------------------
+#
+# Boxes live at `cases/{case_id}/annotations/{box_id}` once a review starts.
+# Before that, the page shows the dataset (CSV) boxes read-only.
+# Box numbers on screen follow the `order` field, starting at 1.
+
+
+class BoxError(ValueError):
+    """A lesion box is outside the image or has no area."""
+
+
+@dataclass(frozen=True)
+class ReviewBox:
+    """One box on the review page. `box_id` is None for unsaved dataset boxes."""
+
+    box_id: str | None
+    roi: ROI
+    source: str
+
+
+def check_box(roi: ROI, width: int, height: int) -> ROI:
+    """Make sure a box has integer edges, positive size, and lies inside the image."""
+    edges = (roi.left, roi.top, roi.right, roi.bottom)
+    if not all(isinstance(value, int) and not isinstance(value, bool) for value in edges):
+        raise BoxError("박스 좌표는 정수여야 합니다.")
+    if roi.width <= 0 or roi.height <= 0:
+        raise BoxError("박스의 가로와 세로는 1픽셀 이상이어야 합니다.")
+    if roi.left < 0 or roi.top < 0 or roi.right > width or roi.bottom > height:
+        raise BoxError("박스가 영상 밖으로 나갔습니다.")
+    return roi
+
+
+def _box_fields(roi: ROI) -> dict:
+    return {"left": roi.left, "top": roi.top, "right": roi.right, "bottom": roi.bottom}
+
+
+def _roi(data: dict) -> ROI:
+    return ROI(int(data["left"]), int(data["top"]), int(data["right"]), int(data["bottom"]))
+
+
+def _saved_boxes(case_ref) -> list:
+    docs = list(case_ref.collection("annotations").stream())
+    return sorted(docs, key=lambda doc: (doc.to_dict().get("order", 0), doc.id))
+
+
+def import_dataset_boxes(batch, case_ref, boxes, actor: dict) -> int:
+    """Queue copies of the dataset boxes when a review starts; return how many."""
+    for order, roi in enumerate(boxes, start=1):
+        batch.set(case_ref.collection("annotations").document(), {
+            **_box_fields(roi),
+            "order": order,
+            "source": "rsna",
+            "created_by": actor["uid"],
+            "updated_by": actor["uid"],
+            "created_at": firestore.SERVER_TIMESTAMP,
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        })
+    return len(boxes)
+
+
+def load_review_boxes(case_id: str, dataset_boxes, id_token: str) -> list[ReviewBox]:
+    """Boxes to show: Firestore boxes once the review started, else the dataset boxes."""
+    workflow.current_actor(id_token)
+    ref = workflow.case_ref(case_id)
+    case = workflow.load_case(ref)
+    if not case.get("boxes_imported"):
+        return [ReviewBox(None, roi, "rsna") for roi in dataset_boxes]
+    return [
+        ReviewBox(doc.id, _roi(doc.to_dict()), doc.to_dict().get("source", "reviewer"))
+        for doc in _saved_boxes(ref)
+    ]
+
+
+def _editable_case(case_id: str, id_token: str):
+    actor = workflow.current_actor(id_token)
+    ref = workflow.case_ref(case_id)
+    case = workflow.load_case(ref)
+    if not workflow.can_work_on(case, actor):
+        raise PermissionError("검토 중인 케이스에서 배정된 검토자나 관리자만 박스를 고칠 수 있습니다.")
+    return actor, ref
+
+
+def _find_box(docs, box_id: str) -> tuple[int, object]:
+    for number, doc in enumerate(docs, start=1):
+        if doc.id == box_id:
+            return number, doc
+    raise BoxError("존재하지 않는 박스입니다.")
+
+
+def add_box(case_id: str, roi: ROI, image_size: tuple[int, int], id_token: str) -> str:
+    """Save a new reviewer box at the end of the list and return its id."""
+    from services import history
+
+    check_box(roi, *image_size)
+    actor, ref = _editable_case(case_id, id_token)
+    docs = _saved_boxes(ref)
+    order = max((doc.to_dict().get("order", 0) for doc in docs), default=0) + 1
+
+    box_ref = ref.collection("annotations").document()
+    batch = database.get_db().batch()
+    batch.set(box_ref, {
+        **_box_fields(roi),
+        "order": order,
+        "source": "reviewer",
+        "created_by": actor["uid"],
+        "updated_by": actor["uid"],
+        "created_at": firestore.SERVER_TIMESTAMP,
+        "updated_at": firestore.SERVER_TIMESTAMP,
+    })
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.BOX_ADD, {
+        "box_id": box_ref.id, "box": len(docs) + 1, "roi": list(_box_fields(roi).values()),
+    }))
+    batch.commit()
+    return box_ref.id
+
+
+def update_box(case_id: str, box_id: str, roi: ROI, image_size: tuple[int, int], id_token: str) -> None:
+    """Move or resize one saved box."""
+    from services import history
+
+    check_box(roi, *image_size)
+    actor, ref = _editable_case(case_id, id_token)
+    number, doc = _find_box(_saved_boxes(ref), box_id)
+    before = _roi(doc.to_dict())
+    if before == roi:
+        raise BoxError("박스 위치가 바뀌지 않았습니다.")
+
+    batch = database.get_db().batch()
+    batch.update(doc.reference, {
+        **_box_fields(roi), "updated_by": actor["uid"], "updated_at": firestore.SERVER_TIMESTAMP,
+    })
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.BOX_EDIT, {
+        "box_id": box_id,
+        "box": number,
+        "from": list(_box_fields(before).values()),
+        "to": list(_box_fields(roi).values()),
+    }))
+    batch.commit()
+
+
+def delete_box(case_id: str, box_id: str, id_token: str) -> None:
+    """Delete one saved box together with its review opinion."""
+    from services import history
+
+    actor, ref = _editable_case(case_id, id_token)
+    number, doc = _find_box(_saved_boxes(ref), box_id)
+
+    batch = database.get_db().batch()
+    batch.delete(doc.reference)
+    batch.delete(ref.collection("opinions").document(box_id))
+    history.add_event(batch, ref, history.make_event(case_id, actor, history.BOX_DELETE, {
+        "box_id": box_id, "box": number, "roi": list(_box_fields(_roi(doc.to_dict())).values()),
+    }))
+    batch.commit()
